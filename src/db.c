@@ -181,15 +181,17 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
     return o;
 }
 
-/* For hash keys, updates the tracking after a write that may have changed whether the hash has volatile fields.
+/* For hash keys, updates the tracking after a write to a hash that had or has volatile fields.
  * 'had_volatile' and 'tracked_before' are read by the caller before the write, since a listpack loses its cache
- * together with its header when the last volatile field goes. Does nothing when there is no transition. */
+ * together with its header when the last volatile field goes. A transition adds or removes the hash. A hash that
+ * had and still has volatile fields is compared with its earliest-expiry estimate and moved earlier when needed:
+ * a TTL set earlier, an insert split, or a RAX shrink after a removal can all lower the bound. */
 void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o, bool had_volatile, long long tracked_before) {
     if (objectGetType(o) != OBJ_HASH) return;
     bool has_volatile = hashTypeHasVolatileFields(o);
-    if (has_volatile && !had_volatile) {
+    if (has_volatile) {
         dbIndexTrack(db, o);
-    } else if (!has_volatile && had_volatile) {
+    } else if (had_volatile) {
         bool removed = dbIndexUntrackAt(db, o, tracked_before);
         serverAssert(removed);
     }
@@ -2243,6 +2245,9 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
         if (!hashTypeHasVolatileFields(o)) {
             bool removed = dbIndexUntrackAt(db, o, tracked_before);
             serverAssert(removed);
+        } else if (hashTypeGetTrackedExpiry(o) != VOLATILE_TRACKED_NOT_INDEXED) {
+            /* The RAX shrink in vsetRemoveExpired() can lower the bound of the remaining fields. */
+            dbIndexTrack(db, o);
         }
 
         /* Check if key is now empty after removing expired fields */
