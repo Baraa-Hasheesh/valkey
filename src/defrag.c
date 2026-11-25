@@ -661,6 +661,10 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
 
     if (bgIteration_isEntryInuse(ob)) return;
 
+    /* Read the index cache before the robj may move, the old pointer must not be read after it. */
+    long long tracked = VOLATILE_TRACKED_NOT_INDEXED;
+    if (ob->type == OBJ_HASH && hashTypeHasVolatileFields(ob)) tracked = hashTypeGetTrackedExpiry(ob);
+
     /* Try to defrag robj and/or string value. */
     if ((newob = activeDefragStringOb(ob))) {
         *elemref = newob;
@@ -678,6 +682,7 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
             hashtable *keys_with_volatile_items_ht = kvstoreGetHashtable(db->keys_with_volatile_items, slot);
             bool replaced = hashtableReplaceReallocatedEntry(keys_with_volatile_items_ht, ob, newob);
             serverAssert(replaced);
+            dbIndexReplaceReallocated(db, ob, newob, tracked);
         }
         ob = newob;
     }

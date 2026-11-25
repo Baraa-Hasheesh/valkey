@@ -4102,6 +4102,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
 int parseScanCursorOrReply(client *c, sds buf, unsigned long long *cursor);
 int dbAsyncDelete(serverDb *db, robj *key);
 void emptyDbAsync(serverDb *db);
+void lazyfreeFreeDatabase(void *args[]);
 size_t lazyfreeGetPendingObjectsCount(void);
 size_t lazyfreeGetFreedObjectsCount(void);
 void lazyfreeResetStats(void);
@@ -4116,6 +4117,7 @@ void dbTrackKeyWithVolatileItems(serverDb *db, robj *o);
 #define dbIndexUntag(e) ((robj *)((uintptr_t)(e) & ~(uintptr_t)1))
 void dbIndexTrack(serverDb *db, robj *o);
 void dbIndexTrackAt(serverDb *db, robj *o, long long expiry);
+void dbIndexReplaceReallocated(serverDb *db, robj *oldo, robj *newo, long long tracked);
 void dbIndexUntrack(serverDb *db, robj *o);
 bool dbIndexUntrackAt(serverDb *db, robj *o, long long tracked);
 sds hfeIndexCheckDb(serverDb *db);
