@@ -668,3 +668,86 @@ TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
     expectCheckOk();
 }
+
+/* Defrag of the index buckets (the index defrag stage, t8). The callback copies
+ * bucket memory only. It never reads or moves an entry, which is the contract
+ * the per-hash field defrag uses. vsetScanDefrag walks the buckets with a cursor
+ * and returns 0 when the walk is done. */
+static void *hfeIdxBucketCopy(void *ptr) {
+    size_t size = zmalloc_usable_size(ptr);
+    void *newptr = zmalloc(size);
+    memcpy(newptr, ptr, size);
+    zfree(ptr);
+    return newptr;
+}
+
+TEST_F(HfeIndexTest, DefragWalkMovesBucketsKeepsEntries) {
+    /* 100 entries stay in one VECTOR bucket. Above 127 entries the index is a
+     * RAX, and vsetScanDefrag relocates RAX nodes with activeDefragAlloc, not
+     * with the callback. That needs allocatorDefragInit, which this fixture
+     * does not run, so the RAX path is not covered here. */
+    static const int n = 100;
+    long long now = mstime();
+    robj **hs = (robj **)zcalloc(sizeof(robj *) * n);
+    long long *exps = (long long *)zcalloc(sizeof(long long) * n);
+    for (int i = 0; i < n; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "dfg-%d", i);
+        exps[i] = now + 1000 + (long long)i * 7;
+        robj *o = createHashObject();
+        bool expired = false;
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), exps[i], HASH_SET_COPY, &expired);
+        o = objectSetKeyAndExpire(o, sdsnew(name), EXPIRY_NONE);
+        hs[i] = o;
+        dbIndexTrackAt(db, o, exps[i]);
+    }
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), (size_t)n);
+
+    /* Snapshot the entries before the walk. */
+    robj **before = (robj **)zcalloc(sizeof(robj *) * n);
+    int count = 0;
+    vsetIterator it;
+    vsetInitIterator(&db->volatile_items_by_expiry, &it);
+    void *entry;
+    while (vsetNext(&it, &entry)) {
+        if (count < n) before[count] = dbIndexUntag(entry);
+        count++;
+    }
+    EXPECT_EQ(count, n);
+
+    /* Walk all the buckets, one cursor step at a time. */
+    size_t cursor = 0;
+    size_t steps = 0;
+    do {
+        cursor = vsetScanDefrag(&db->volatile_items_by_expiry, cursor, hfeIdxBucketCopy);
+        steps++;
+    } while (cursor != 0 && steps < 1000000);
+    EXPECT_EQ(cursor, 0u);
+
+    /* Same size, and every entry is still in the index as the same pointer. */
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), (size_t)n);
+    robj **after = (robj **)zcalloc(sizeof(robj *) * n);
+    count = 0;
+    vsetInitIterator(&db->volatile_items_by_expiry, &it);
+    while (vsetNext(&it, &entry)) {
+        if (count < n) after[count] = dbIndexUntag(entry);
+        count++;
+    }
+    EXPECT_EQ(count, n);
+    for (int i = 0; i < n; i++) {
+        bool found = false;
+        for (int j = 0; j < n && !found; j++) found = (before[i] == after[j]);
+        EXPECT_TRUE(found) << "entry " << i << " is missing or moved after the defrag walk";
+    }
+
+    /* Clean up: untrack every entry, then free the hashes. */
+    for (int i = 0; i < n; i++) {
+        EXPECT_TRUE(dbIndexUntrackAt(db, hs[i], exps[i]));
+        decrRefCount(hs[i]);
+    }
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    zfree(before);
+    zfree(after);
+    zfree(hs);
+    zfree(exps);
+}

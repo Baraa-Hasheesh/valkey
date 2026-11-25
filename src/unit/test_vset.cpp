@@ -23,6 +23,9 @@ extern "C" {
 #include "fmacros.h"
 #include "vset.h"
 #include "zmalloc.h"
+
+/* Declared in server.h, which this file does not include. */
+void *activeDefragAlloc(void *ptr);
 }
 
 typedef entry mock_entry;
@@ -848,6 +851,48 @@ TEST_F(VsetTest, TestVsetDefrag) {
     }
     ASSERT_EQ(defrag_vset(&set, 0, 0), 0u);
 
+    vsetRelease(&set);
+}
+
+/* A set with more than 127 entries and distinct expiries is a RAX of buckets.
+ * vsetScanDefrag then walks it over several calls with a static cursor. Drive
+ * the whole walk with activeDefragAlloc, the callback the index defrag stage
+ * passes, and check that the walk ends and no entry moved. */
+TEST_F(VsetTest, TestVsetDefragWalkRaxKeepsEntries) {
+    static const int n = 3000;
+    vset set;
+    vsetInit(&set);
+    for (int i = 0; i < n; i++) insert_mock_entry(&set);
+    ASSERT_EQ(vsetSize(&set), (size_t)n);
+
+    size_t cursor = 0;
+    size_t steps = 0;
+    do {
+        cursor = vsetScanDefrag(&set, cursor, activeDefragAlloc);
+        steps++;
+    } while (cursor != 0 && steps < 1000000);
+    EXPECT_EQ(cursor, 0u);
+    /* One call only would mean a single bucket, which is not the RAX case. */
+    EXPECT_GT(steps, 1u);
+
+    /* Same size, and every inserted entry is still in the set as the same pointer. */
+    ASSERT_EQ(vsetSize(&set), (size_t)n);
+    void **got = (void **)zcalloc(sizeof(void *) * n);
+    vsetIterator it;
+    vsetInitIterator(&set, &it);
+    void *entry;
+    int count = 0;
+    while (vsetNext(&it, &entry)) {
+        if (count < n) got[count] = entry;
+        count++;
+    }
+    EXPECT_EQ(count, n);
+    for (int i = 0; i < n; i++) {
+        bool found = false;
+        for (int j = 0; j < n && !found; j++) found = (got[j] == (void *)mock_entries[i]);
+        EXPECT_TRUE(found) << "entry " << i << " is missing or moved after the defrag walk";
+    }
+    zfree(got);
     vsetRelease(&set);
 }
 
