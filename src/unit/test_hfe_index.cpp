@@ -664,7 +664,12 @@ TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
  * minimum of the near fields. The track after the removal must move the entry
  * to that minimum. The expiries are not aligned to the bucket end. */
 TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
-    long long now = mstime();
+    /* Anchor the expiries to a multiple of 8192 ms (VOLATILESET_BUCKET_INTERVAL_MAX,
+     * src/vset.c:723), so the bucket layout does not depend on the wall clock.
+     * The base stays in the future. The +7 and +3 offsets keep the expiries off
+     * the bucket ends, as the layout requires. */
+    const long long BUCKET_MAX = 1LL << 13;
+    long long now = (mstime() & ~(BUCKET_MAX - 1LL)) + (1LL << 20);
     bool expired = false;
     char name[32];
     robj *o = createHashObject();
@@ -683,6 +688,10 @@ TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
     dbIndexTrack(db, o);
     ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
     long long bucket_end = hashTypeGetTrackedExpiry(o);
+    long long minimum = now + 100007;
+    /* Precondition: the tracked bucket ends after the minimum, so the shrink
+     * has to move the tracked expiry earlier for the test to pass. */
+    ASSERT_LT(minimum, bucket_end);
     expectCheckOk();
 
     for (int i = 0; i < 50; i++) {
@@ -693,7 +702,6 @@ TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
     }
     dbIndexTrack(db, o);
 
-    long long minimum = now + 100007;
     EXPECT_EQ(hashTypeGetEarliestExpiry(o), minimum);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), minimum);
     EXPECT_LT(minimum, bucket_end);
