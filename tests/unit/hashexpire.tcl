@@ -6078,3 +6078,192 @@ start_server {tags {"hashexpire external:skip"}} {
         }
     }
 }
+
+# ---------------------------------------------------------------------------
+# HFE index hooks (task t7): every write that moves a field TTL earlier, adds a
+# field TTL, or removes a field from a hashtable hash must leave the cached
+# expiry at or before the earliest field expiry. The check replies OK only then.
+# A RAX field vset (more than 127 fields) can shrink on a removal, and its
+# bound then drops to the exact minimum.
+# ---------------------------------------------------------------------------
+
+# Fields f0..f(n-1) with value v<i>, as a flat FIELDS-style list.
+proc hfe_index_pairs {prefix from to} {
+    set args {}
+    for {set i $from} {$i < $to} {incr i} { lappend args "$prefix$i" v$i }
+    return $args
+}
+
+# Field names f<from>..f<to-1>.
+proc hfe_index_names {prefix from to} {
+    set names {}
+    for {set i $from} {$i < $to} {incr i} { lappend names "$prefix$i" }
+    return $names
+}
+
+# Build a hashtable hash of 150 fields. f0..f99 expire at +100 s and f100..f149
+# at +900 s. The index entry is added by DEBUG RELOAD (dbAdd), so the cache is
+# the first RAX bucket end, which is later than the exact minimum of the near
+# fields. Returns the hash encoding.
+proc hfe_index_rax_setup {r} {
+    $r flushall
+    $r config set hash-max-listpack-entries 128
+    $r hset h {*}[hfe_index_pairs f 0 150]
+    $r hpexpire h 100000 FIELDS 100 {*}[hfe_index_names f 0 100]
+    $r hpexpire h 900000 FIELDS 50 {*}[hfe_index_names f 100 150]
+    $r debug reload
+    assert_equal hashtable [$r object encoding h]
+    assert_equal 1 [get_keys_with_volatile_items $r]
+    hfe_index_ok $r
+}
+
+start_server {tags {"hashexpire external:skip"}} {
+    foreach enc {listpack hashtable} {
+        test "HFE index hooks: HEXPIRE to an earlier time moves the cache ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 3600000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            hfe_index_ok r
+            assert_equal 1 [r hpexpire h 10000 FIELDS 1 f1]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index hooks: HEXPIRE to a later time keeps the earlier cache ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 10000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            hfe_index_ok r
+            assert_equal 1 [r hpexpire h 7200000 FIELDS 1 f2]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index hooks: HINCRBY on a field with a TTL keeps the hash indexed ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 3600000 FIELDS 3 n 5 f2 v2 f3 v3
+            assert_equal 6 [r hincrby h n 1]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+            assert_morethan [r httl h FIELDS 1 n] 0
+        }
+
+        test "HFE index hooks: HGETEX EX to an earlier time moves the cache ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 3600000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            assert_equal {v1} [r hgetex h EX 5 FIELDS 1 f1]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index hooks: HSETEX to an earlier time on one of two volatile fields ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 3600000 FIELDS 2 f1 v1 f2 v2
+            assert_equal 1 [r hsetex h PX 10000 FIELDS 1 f1 v1]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index hooks: HSET without TTL on a hash with no field TTLs stays out of the index ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hset h a 1 b 2 n 5
+            assert_equal 6 [r hincrby h n 1]
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index hooks: a failing HSETEX does not change the index ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 3600000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            catch {r hsetex h PX 10000 FIELDS 2 f1 v1} e
+            assert_match {ERR*} $e
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+        }
+    }
+
+    test {HFE index hooks: HEXPIRE to an earlier time on a RAX field vset moves the cache} {
+        r flushall
+        r config set hash-max-listpack-entries 128
+        # 130 fields at +3600 s: the vset is a RAX with a first bucket that ends near +3600 s.
+        r hsetex h PX 3600000 FIELDS 130 {*}[hfe_index_pairs f 0 130]
+        hfe_index_ok r
+        assert_equal hashtable [r object encoding h]
+        assert_equal 1 [r hpexpire h 10000 FIELDS 1 f0]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index hooks: an earlier TTL that splits a full first RAX bucket moves the cache} {
+        r flushall
+        # Hashtable encoding for every hash in this test, so the field vset is used.
+        hfe_index_setup_enc r hashtable
+        # Window A ends at aend, a multiple of 8192 ms, about +3600 s from now.
+        # 127 fields sit in A, spread over several 16 ms windows, and the last
+        # one ends exactly at aend. So the first RAX bucket is a full vector of
+        # 127 with min_bucket_ts != max_bucket_ts (vset.c splitBucketIfPossible).
+        set aend [expr {([clock milliseconds] + 3600000) / 8192 * 8192 + 8192}]
+        for {set i 0} {$i < 127} {incr i} {
+            set exp [expr {$aend - 8192 + $i * 64}]
+            if {$i == 126} { set exp [expr {$aend - 8}] }
+            r hset h f$i v$i
+            assert_equal 1 [r hpexpireat h $exp FIELDS 1 f$i]
+        }
+        # The 128th field goes to a later window, which turns the vset into a RAX.
+        r hset h f127 v127
+        assert_equal 1 [r hpexpireat h [expr {$aend + 16384 + 100}] FIELDS 1 f127]
+        # DEBUG RELOAD enters the hash through dbAdd, so the cache is the
+        # first bucket end, aend.
+        r debug reload
+        assert_equal hashtable [r object encoding h]
+        hfe_index_ok r
+        # z has no TTL, then gets one inside the first window, earlier than aend.
+        # That splits the full first bucket and lowers the bound.
+        r hset h z zv
+        hfe_index_ok r
+        assert_equal 1 [r hpexpireat h [expr {$aend - 4000}] FIELDS 1 z]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index hooks: HSETEX KEEPTTL on far fields of a RAX hash keeps the index valid} {
+        hfe_index_rax_setup r
+        set pairs {}
+        foreach name [hfe_index_names f 100 150] { lappend pairs $name new }
+        r hsetex h KEEPTTL FIELDS 50 {*}$pairs
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_morethan [r httl h FIELDS 1 f100] 0
+    }
+
+    test {HFE index hooks: HPERSIST of the far fields shrinks the RAX and moves the cache} {
+        hfe_index_rax_setup r
+        assert_equal [lrepeat 50 1] [r hpersist h FIELDS 50 {*}[hfe_index_names f 100 150]]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_morethan [r httl h FIELDS 1 f0] 0
+    }
+
+    test {HFE index hooks: HGETDEL of the far fields shrinks the RAX and moves the cache} {
+        hfe_index_rax_setup r
+        assert_equal 50 [llength [r hgetdel h FIELDS 50 {*}[hfe_index_names f 100 150]]]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index hooks: HSET that clears the TTL of the far fields shrinks the RAX and moves the cache} {
+        hfe_index_rax_setup r
+        r hset h {*}[hfe_index_pairs f 100 150]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_equal -1 [r httl h FIELDS 1 f100]
+    }
+
+    test {HFE index hooks: HDEL of the far fields shrinks the RAX and moves the cache} {
+        hfe_index_rax_setup r
+        assert_equal 50 [r hdel h {*}[hfe_index_names f 100 150]]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+
+    # Restore the default listpack limit for the tests after this block.
+    r config set hash-max-listpack-entries 512
+}
