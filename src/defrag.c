@@ -960,6 +960,27 @@ static doneStatus defragStageKeysWithvolaItemsKvstore(monotime endtime, void *ta
                                     scanHashtableCallbackCountScanned, NULL, NULL);
 }
 
+// Target is a DBID.  Defrags only the buckets of the volatile items index.  The entries are
+// keyspace robjs, and activeDefragAlloc never looks at them, so they are not modified.
+// Stages run one at a time, so no other vset scan is in progress while this cursor is live.
+static doneStatus defragStageVolatileItemsIndex(monotime endtime, void *target, void *privdata) {
+    UNUSED(privdata);
+    static size_t cursor; // STATIC - this persists
+    if (endtime == 0) {
+        cursor = 0; // required initialization, a new pass starts from the first bucket
+        return DEFRAG_NOT_DONE;
+    }
+    int dbid = (uintptr_t)target;
+    /* Re-read the index on every call: SWAPDB and flushes replace server.db[dbid]->volatile_items_by_expiry. */
+    vset *set = &server.db[dbid]->volatile_items_by_expiry;
+    do {
+        cursor = vsetScanDefrag(set, cursor, activeDefragAlloc);
+        server.stat_hfe_index_defrag_visits++;
+        if (cursor == 0) return DEFRAG_DONE;
+    } while (getMonotonicUs() < endtime);
+    return DEFRAG_NOT_DONE;
+}
+
 
 static doneStatus defragStagePubsubKvstore(monotime endtime, void *target, void *privdata) {
     // target is server.pubsub_channels or server.pubsubshard_channels
@@ -1239,6 +1260,7 @@ static void beginDefragCycle(void) {
         addDefragStage(defragStageDbKeys, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageExpiresKvstore, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageKeysWithvolaItemsKvstore, (void *)(uintptr_t)dbid, NULL);
+        addDefragStage(defragStageVolatileItemsIndex, (void *)(uintptr_t)dbid, NULL);
     }
 
     static getClientChannelsFnWrapper getClientPubSubChannelsFn = {getClientPubSubChannels};
