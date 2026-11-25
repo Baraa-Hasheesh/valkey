@@ -568,6 +568,22 @@ unsigned char *lpStart(unsigned char *lp) {
     return lp + LP_HDR_SIZE;
 }
 
+/* Return a pointer to the k-th leading metadata (tagged) entry, for k = 0 or 1,
+ * or NULL if the listpack does not have k+1 leading tagged entries. Any other
+ * k also returns NULL. Leading entries are the aggregate headers described in
+ * lpValidateIntegrity(): k = 0 is the one at lpStart, and k = 1 is the optional
+ * second one right after it. */
+unsigned char *lpGetLeadingMetadata(unsigned char *lp, int k) {
+    if (k < 0 || k > 1) return NULL;
+    unsigned char *p = lpStart(lp);
+    if (!lpIsMetadata(p)) return NULL;
+    if (k == 1) {
+        p = lpSkip(p);
+        if (!lpIsMetadata(p)) return NULL; /* Also NULL when p is EOF. */
+    }
+    return p;
+}
+
 /* Return the listpack element pointed by 'p'.
  *
  * The function changes behavior depending on the passed 'intbuf' value.
@@ -1454,6 +1470,7 @@ int lpValidateIntegrity(unsigned char *lp, size_t size, listpackValidateEntryCB 
     /* Validate the individual entries. */
     uint32_t count = 0;
     int seen_real = 0;
+    int leading_meta = 0;
     uint32_t numele = lpGetNumElements(lp);
     unsigned char *p = lp + LP_HDR_SIZE;
     while (p && p[0] != LP_EOF) {
@@ -1465,11 +1482,16 @@ int lpValidateIntegrity(unsigned char *lp, size_t size, listpackValidateEntryCB 
 
         /* Metadata (tagged) entries are only legal where the caller allows
          * them (hash listpacks) and are not counted in numele. They must
-         * trail a real element, with one exception: a single tagged entry may
-         * lead the listpack as the owning type's aggregate header. */
+         * trail a real element, with one exception: up to two tagged entries
+         * may lead the listpack, as the owning type's aggregate header (first,
+         * at lpStart) and an optional second header right after it. */
         if (lpIsMetadata(prev)) {
             if (!allow_metadata) return 0;
-            if (!seen_real && !(prev == lpStart(lp))) return 0;
+            if (!seen_real) {
+                if (leading_meta == 0 && prev != lpStart(lp)) return 0;
+                if (leading_meta >= 2) return 0;
+                leading_meta++;
+            }
         } else {
             count++;
             seen_real = 1;
