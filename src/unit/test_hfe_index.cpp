@@ -625,3 +625,54 @@ TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
     /* Drop the extra reference. The keyspace no longer holds o. */
     decrRefCount(o);
 }
+
+/* Scenario 11, RAX shrink: a hashtable hash with 150 volatile fields has a RAX
+ * field vset of two buckets, and the index cache is the first bucket end. Removing
+ * the 50 far fields leaves one bucket, so the vset estimate becomes the exact
+ * minimum of the near fields. The track after the removal must move the entry
+ * to that minimum. The expiries are not aligned to the bucket end. */
+TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
+    /* Anchor the expiries to a multiple of 8192 ms (VOLATILESET_BUCKET_INTERVAL_MAX,
+     * src/vset.c:723), so the bucket layout does not depend on the wall clock.
+     * The base stays in the future. The +7 and +3 offsets keep the expiries off
+     * the bucket ends, as the layout requires. */
+    const long long BUCKET_MAX = 1LL << 13;
+    long long now = (mstime() & ~(BUCKET_MAX - 1LL)) + (1LL << 20);
+    bool expired = false;
+    char name[32];
+    robj *o = createHashObject();
+    for (int i = 0; i < 100; i++) {
+        snprintf(name, sizeof(name), "n%d", i);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 100000 + i * 13 + 7, HASH_SET_COPY, &expired);
+    }
+    for (int i = 0; i < 50; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 900000 + i * 17 + 3, HASH_SET_COPY, &expired);
+    }
+    if (objectGetEncoding(o) != OBJ_ENCODING_HASHTABLE) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+    o = objectSetKeyAndExpire(o, sdsnew("h1"), EXPIRY_NONE);
+    objs[nobjs++] = o;
+
+    dbIndexTrack(db, o);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    long long bucket_end = hashTypeGetTrackedExpiry(o);
+    long long minimum = now + 100007;
+    /* Precondition: the tracked bucket ends after the minimum, so the shrink
+     * has to move the tracked expiry earlier for the test to pass. */
+    ASSERT_LT(minimum, bucket_end);
+    expectCheckOk();
+
+    for (int i = 0; i < 50; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        sds field = sdsnew(name);
+        EXPECT_TRUE(hashTypeDelete(o, field));
+        sdsfree(field);
+    }
+    dbIndexTrack(db, o);
+
+    EXPECT_EQ(hashTypeGetEarliestExpiry(o), minimum);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), minimum);
+    EXPECT_LT(minimum, bucket_end);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
+}
