@@ -1179,3 +1179,323 @@ TEST_F(VsetTest, TestVsetRemoveEntryWithExplicitExpiryNotPresentRax) {
     for (int i = 0; i < 2 * EXPLICIT_BUCKET_SIZE; i++) mockFreeEntry(entries[i]);
     mockFreeEntry(missing);
 }
+
+/* ---- Straddling RAX front bucket: a due entry is removed, a future one is not ----
+ *
+ * The front bucket of a RAX set is keyed by its window end, which is up to
+ * 8192 ms after the entries it holds. Each test below puts `now` inside the
+ * front window [16384, 24576), so the front key is > now while some entries
+ * in that bucket are <= now. The expiry callback records what it removes and
+ * does not assert, so a wrong removal fails a check and does not abort the
+ * test binary. */
+#define STRADDLE_NOW 17385LL
+#define STRADDLE_DUE 17384LL     /* <= STRADDLE_NOW */
+#define STRADDLE_FUTURE 17387LL  /* > STRADDLE_NOW, same 16 ms bin as STRADDLE_DUE */
+#define STRADDLE_LATER 17400LL   /* > STRADDLE_NOW, a different 16 ms bin */
+#define STRADDLE_FAR 100000000LL /* a later RAX bucket; > 127 entries force RAX */
+#define STRADDLE_MAX_REMOVED 256
+
+static mock_entry *straddle_removed[STRADDLE_MAX_REMOVED];
+static int straddle_removed_count = 0;
+static int straddle_removed_bad = 0;
+
+static int straddle_collect_expire(void *entry, void *ctx) {
+    long long now = *(long long *)ctx;
+    if (mockGetExpiry(entry) > now) straddle_removed_bad++;
+    if (straddle_removed_count < STRADDLE_MAX_REMOVED) straddle_removed[straddle_removed_count] = (mock_entry *)entry;
+    straddle_removed_count++;
+    return 1;
+}
+
+static bool straddle_was_removed(const mock_entry *e) {
+    int n = straddle_removed_count < STRADDLE_MAX_REMOVED ? straddle_removed_count : STRADDLE_MAX_REMOVED;
+    for (int i = 0; i < n; i++) {
+        if (straddle_removed[i] == e) return true;
+    }
+    return false;
+}
+
+static void straddle_reset(void) {
+    straddle_removed_count = 0;
+    straddle_removed_bad = 0;
+}
+
+/* Adds n entries with the given expiry, recording them in entries[*idx...]. */
+static void straddle_add(vset *set, mock_entry **entries, int *idx, const char *prefix, int n, long long expiry) {
+    for (int i = 0; i < n; i++) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "%s_%d", prefix, i);
+        entries[*idx] = mockCreateEntry(buf, expiry);
+        ASSERT_TRUE(vsetAddEntry(set, mockGetExpiry, entries[*idx]));
+        (*idx)++;
+    }
+}
+
+static void straddle_free(mock_entry **entries, int n) {
+    for (int i = 0; i < n; i++) mockFreeEntry(entries[i]);
+}
+
+/* Scenario 2: RAX set, front window contains now, one due and one future entry.
+ * max_count 1 removes only the due entry. A later call with a larger max_count
+ * must not take the future entry. */
+TEST_F(VsetTest, TestVsetRaxStraddlingFrontRemovesOnlyDueEntry) {
+    vset set;
+    vsetInit(&set);
+    mock_entry *entries[129];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "far", 127, STRADDLE_FAR);
+    straddle_add(&set, entries, &idx, "due", 1, STRADDLE_DUE);
+    straddle_add(&set, entries, &idx, "fut", 1, STRADDLE_FUTURE);
+    ASSERT_EQ(vsetSize(&set), (size_t)129);
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    long long now = STRADDLE_NOW;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1, &now);
+    ASSERT_EQ(removed, (size_t)1);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_TRUE(straddle_was_removed(entries[127]));
+    ASSERT_FALSE(straddle_was_removed(entries[128]));
+    ASSERT_EQ(vsetSize(&set), (size_t)128);
+
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)0);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_FALSE(straddle_was_removed(entries[128]));
+    ASSERT_EQ(vsetSize(&set), (size_t)128);
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}
+
+/* Scenario 3: RAX set, front window contains now, but every entry is in the
+ * future. Nothing is removed, and the call returns at once. */
+TEST_F(VsetTest, TestVsetRaxStraddlingFrontNoDueEntryRemovesNothing) {
+    vset set;
+    vsetInit(&set);
+    mock_entry *entries[129];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "far", 127, STRADDLE_FAR);
+    straddle_add(&set, entries, &idx, "fut", 1, STRADDLE_FUTURE);
+    straddle_add(&set, entries, &idx, "later", 1, STRADDLE_LATER);
+    ASSERT_EQ(vsetSize(&set), (size_t)129);
+
+    long long now = STRADDLE_NOW;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)0);
+    ASSERT_EQ(straddle_removed_count, 0);
+    ASSERT_EQ(vsetSize(&set), (size_t)129);
+
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1, &now);
+    ASSERT_EQ(removed, (size_t)0);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}
+
+/* Scenario 4: RAX set whose only bucket is a hashtable (128 entries, all in one
+ * 16 ms bin, so the vector cannot split). Half the entries are due and half are
+ * in the future. Only the due half may be removed. */
+TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontRemovesOnlyDueEntries) {
+    vset set;
+    vsetInit(&set);
+    mock_entry *entries[128];
+    for (int i = 0; i < 128; i++) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "ht_%d", i);
+        long long expiry = (i % 2 == 0) ? STRADDLE_DUE : STRADDLE_FUTURE;
+        entries[i] = mockCreateEntry(buf, expiry);
+        ASSERT_TRUE(vsetAddEntry(&set, mockGetExpiry, entries[i]));
+    }
+    ASSERT_EQ(vsetSize(&set), (size_t)128);
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    long long now = STRADDLE_NOW;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)64);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    for (int i = 0; i < 128; i++) {
+        ASSERT_EQ(straddle_was_removed(entries[i]), (i % 2 == 0));
+    }
+    ASSERT_EQ(vsetSize(&set), (size_t)64);
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)0);
+    ASSERT_EQ(straddle_removed_bad, 0);
+
+    vsetRelease(&set);
+    straddle_free(entries, 128);
+}
+
+/* Counts the getter calls, so a test can tell a walk over the entries from a
+ * call that returns early. */
+static long long straddle_getter_calls = 0;
+
+static long long straddle_counting_get_expiry(const void *entry) {
+    straddle_getter_calls++;
+    return mockGetExpiry(entry);
+}
+
+/* Straddling HT front, nothing due: once the window's HT child is known to hold
+ * no due entry, a repeat call with the same now must not walk its entries again.
+ * On base every call walks the whole table (one getter call per entry), so the
+ * repeat call makes at least 500 getter calls. The fix caches a lower bound. */
+TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontNotDueSkipsWalk) {
+    vset set;
+    vsetInit(&set);
+    const int n = 500;
+    mock_entry *entries[n];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "htnd", n, STRADDLE_FUTURE);
+    ASSERT_EQ(vsetSize(&set), (size_t)n);
+
+    long long now = STRADDLE_NOW;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, straddle_counting_get_expiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)0);
+
+    straddle_reset();
+    straddle_getter_calls = 0;
+    removed = vsetRemoveExpired(&set, straddle_counting_get_expiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)0);
+    ASSERT_EQ(straddle_removed_count, 0);
+    ASSERT_LT(straddle_getter_calls, 20LL);
+    ASSERT_EQ(vsetSize(&set), (size_t)n);
+
+    /* Once the entries are due, all of them are removed. */
+    now = STRADDLE_FUTURE;
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)n);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_TRUE(vsetIsEmpty(&set));
+
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}
+
+/* Straddling HT front, the bound is cached as future, then an entry with an
+ * earlier expiry in the same window is added. The same child now holds it, so
+ * a call at its expiry must remove it, and the future entries must stay. */
+TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontInsertLowersBound) {
+    vset set;
+    vsetInit(&set);
+    const int n = 500;
+    mock_entry *entries[n + 1];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "htlo", n, STRADDLE_FUTURE);
+
+    long long now = STRADDLE_NOW;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)0);
+
+    /* 16400 is in the same 8192 ms window (its window end is 24576), in an
+     * earlier 16 ms bin than STRADDLE_FUTURE. */
+    const long long early = 16400LL;
+    straddle_add(&set, entries, &idx, "htlo_early", 1, early);
+    ASSERT_EQ(vsetSize(&set), (size_t)(n + 1));
+
+    now = early;
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)1);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_TRUE(straddle_was_removed(entries[n]));
+    ASSERT_EQ(vsetSize(&set), (size_t)n);
+
+    now = STRADDLE_FUTURE;
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)n);
+    ASSERT_EQ(straddle_removed_bad, 0);
+
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}
+
+/* Straddling HT front with two expiries in one window. A call that stops at
+ * max_count does not finish the walk, so it must not raise the bound. The next
+ * call must still reach every due entry, and must not touch the later ones. */
+TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontPartialWalkKeepsBound) {
+    vset set;
+    vsetInit(&set);
+    const int n1 = 300;
+    const int n3 = 300;
+    mock_entry *entries[n1 + n3];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "pw_due", n1, STRADDLE_DUE);
+    straddle_add(&set, entries, &idx, "pw_later", n3, STRADDLE_LATER);
+    ASSERT_EQ(vsetSize(&set), (size_t)(n1 + n3));
+
+    long long now = STRADDLE_DUE;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 100, &now);
+    ASSERT_EQ(removed, (size_t)100);
+    ASSERT_EQ(straddle_removed_bad, 0);
+
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)(n1 - 100));
+    ASSERT_EQ(straddle_removed_count, n1 - 100);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_EQ(vsetSize(&set), (size_t)n3);
+
+    now = STRADDLE_LATER;
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)n3);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_TRUE(vsetIsEmpty(&set));
+
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}
+
+/* Straddling HT front. The entries with the earliest expiry are removed one by
+ * one with vsetRemoveEntry. A stale low bound is safe, so the call at the old
+ * minimum must remove nothing, and the call at the later expiry must remove all
+ * of the remaining entries. */
+TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontRemoveMinimumEntry) {
+    vset set;
+    vsetInit(&set);
+    const int n1 = 200;
+    const int n3 = 200;
+    mock_entry *entries[n1 + n3];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "rm_due", n1, STRADDLE_DUE);
+    straddle_add(&set, entries, &idx, "rm_later", n3, STRADDLE_LATER);
+
+    for (int i = 0; i < n1; i++) {
+        ASSERT_TRUE(vsetRemoveEntry(&set, mockGetExpiry, entries[i]));
+        mockFreeEntry(entries[i]);
+        entries[i] = NULL;
+    }
+    ASSERT_EQ(vsetSize(&set), (size_t)n3);
+
+    long long now = STRADDLE_DUE;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)0);
+    ASSERT_EQ(straddle_removed_count, 0);
+
+    now = STRADDLE_LATER;
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    ASSERT_EQ(removed, (size_t)n3);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_TRUE(vsetIsEmpty(&set));
+
+    vsetRelease(&set);
+    /* The removed entries were freed above, and the expired ones are still
+     * owned by this test (the callback does not free them). */
+    for (int i = n1; i < n1 + n3; i++) mockFreeEntry(entries[i]);
+}

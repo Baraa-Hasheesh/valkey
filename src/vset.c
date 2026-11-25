@@ -869,12 +869,6 @@ static int vsetCompareEntries(const void *a, const void *b) {
     return (ea > eb) - (ea < eb);
 }
 
-/* used for popping form rax bucket where we KNOW all entries are expired. */
-static long long vsetGetExpiryZero(const void *entry) {
-    UNUSED(entry);
-    return 0;
-}
-
 /* Round `expiry` up to the end of its aligned time window (16ms for
  * get_bucket_ts, 8192ms for get_max_bucket_ts). Saturate at LLONG_MAX so an
  * expiry inside the top window below 2^63 cannot overflow signed long long
@@ -1022,8 +1016,21 @@ static uint32_t findSplitPosition(vsetGetExpiryFunc getExpiry, vsetBucket *bucke
 
 #define VSET_BUCKET_KEY_LEN 8
 
+/* Each HASHTABLE bucket carries one long long in its table metadata: a lower
+ * bound on the expiry of its entries. The invariant is that the value is <= the
+ * expiry of every entry in the table. Deletes do not raise it, so it can be
+ * stale low, which is safe: the next scan walks the table once and resets it. */
+static size_t vsetHashtableMetadataSize(void) {
+    return sizeof(long long);
+}
+
+static inline long long *vsetHashtableMinExpiry(hashtable *ht) {
+    return hashtableMetadata(ht);
+}
+
 static hashtableType pointerHashtableType = {
     .hashFunction = hashtablePointerHash,
+    .getMetadataSize = vsetHashtableMetadataSize,
 };
 
 static inline vsetBucket *findBucket(rax *expiry_buckets, long long expiry, unsigned char *key, size_t *key_len, long long *pbucket_ts, raxNode **node) {
@@ -1165,16 +1172,20 @@ static inline vsetBucket *insertToBucket_SINGLE(vsetGetExpiryFunc getExpiry, vse
 }
 
 static inline vsetBucket *insertToBucket_VECTOR(vsetGetExpiryFunc getExpiry, vsetBucket *bucket, void *entry, long long expiry, int pos) {
-    UNUSED(getExpiry);
-    UNUSED(expiry);
     pVector *pv = vsetBucketVector(bucket);
     /* limit of the number of elements in a vector. */
     if (pvLen(pv) >= VOLATILESET_VECTOR_BUCKET_MAX_SIZE) {
         //  Upgrade to hashtable
         hashtable *ht = hashtableCreate(&pointerHashtableType);
+        /* Seed the lower bound with the minimum over the moved entries and the new one. */
+        long long min_expiry = expiry;
         for (uint32_t i = 0; i < pvLen(pv); i++) {
-            hashtableAdd(ht, pvGet(pv, i));
+            void *moved = pvGet(pv, i);
+            long long moved_expiry = getExpiry(moved);
+            if (moved_expiry < min_expiry) min_expiry = moved_expiry;
+            hashtableAdd(ht, moved);
         }
+        *vsetHashtableMinExpiry(ht) = min_expiry;
         pvFree(pv);
         /* Add the new entry as well */
         hashtableAdd(ht, entry);
@@ -1193,10 +1204,11 @@ static inline vsetBucket *insertToBucket_VECTOR(vsetGetExpiryFunc getExpiry, vse
 
 static inline vsetBucket *insertToBucket_HASHTABLE(vsetGetExpiryFunc getExpiry, vsetBucket *bucket, void *entry, long long expiry) {
     UNUSED(getExpiry);
-    UNUSED(expiry);
 
     hashtable *ht = vsetBucketHashtable(bucket);
     assert(hashtableAdd(ht, entry));
+    long long *min_expiry = vsetHashtableMinExpiry(ht);
+    if (expiry < *min_expiry) *min_expiry = expiry;
     return bucket;
 }
 
@@ -1312,6 +1324,7 @@ static inline vsetBucket *removeFromBucket_VECTOR(vsetGetExpiryFunc getExpiry, v
 static inline vsetBucket *removeFromBucket_HASHTABLE(vsetGetExpiryFunc getExpiry, vsetBucket *bucket, void *entry, long long expiry, bool *removed) {
     UNUSED(getExpiry);
     UNUSED(expiry);
+    /* The per-table expiry lower bound stays valid when an entry leaves, so it is not updated here. */
 
     bool success = false;
     vsetBucket *new_bucket = bucket;
@@ -1461,19 +1474,36 @@ static inline size_t vsetBucketRemoveExpired_VECTOR(vsetBucket **bucket, vsetGet
 }
 
 static inline size_t vsetBucketRemoveExpired_HASHTABLE(vsetBucket **bucket, vsetGetExpiryFunc getExpiry, vsetExpiryFunc expiryFunc, mstime_t now, size_t max_count, void *ctx) {
-    UNUSED(getExpiry);
-    UNUSED(now);
     hashtable *ht = vsetBucketHashtable(*bucket);
+    long long *min_expiry = vsetHashtableMinExpiry(ht);
+    /* Every entry expires after now, so there is nothing to walk. */
+    if (*min_expiry > now) return 0;
     hashtableIterator it;
     void *entry;
     size_t count = 0;
+    /* Minimum expiry of the entries this walk skips (they are not due). */
+    long long next_min = LLONG_MAX;
+    bool walked_all = false;
+    /* A hashtable has no order, so the whole table is walked (once) to find the due entries. */
     hashtableInitIterator(&it, ht, HASHTABLE_ITER_SAFE);
-    while (count < max_count && hashtableNext(&it, &entry)) {
+    while (count < max_count) {
+        if (!hashtableNext(&it, &entry)) {
+            walked_all = true;
+            break;
+        }
+        long long expiry = getExpiry(entry);
+        if (expiry > now) {
+            if (expiry < next_min) next_min = expiry;
+            continue;
+        }
         assert(hashtableDelete(ht, entry));
-        expiryFunc(entry, ctx);
+        if (expiryFunc) expiryFunc(entry, ctx);
         count++;
     }
     hashtableCleanupIterator(&it);
+    /* After a full walk, the skipped entries are exactly the ones left, so next_min is the exact minimum.
+     * After a partial walk the old bound is still a valid lower bound and still <= now, so the next call walks again. */
+    if (walked_all) *min_expiry = next_min;
 
     /* Collapse or downgrade the bucket based on how many entries remain.
      *
@@ -1505,15 +1535,22 @@ static inline size_t vsetBucketRemoveExpired_HASHTABLE(vsetBucket **bucket, vset
 }
 
 static inline size_t vsetBucketRemoveExpired_RAX(vsetBucket **bucket, vsetGetExpiryFunc getExpiry, vsetExpiryFunc expiryFunc, mstime_t now, size_t max_count, void *ctx) {
-    UNUSED(getExpiry);
     rax *buckets = vsetBucketRax(*bucket);
     size_t count = 0;
+    /* Key of the last bucket this call finished with. Buckets are visited in key order. */
+    unsigned char after[VSET_BUCKET_KEY_LEN] = {0};
+    size_t after_len = 0;
     while (count < max_count && raxSize(buckets) > 0) {
         raxIterator it;
         raxStart(&it, buckets);
-        raxSeek(&it, "^", NULL, 0);
-        assert(raxNext(&it));
-        /* lets start again by going into the first bucket. */
+        if (after_len)
+            raxSeek(&it, ">", after, after_len);
+        else
+            raxSeek(&it, "^", NULL, 0);
+        if (!raxNext(&it)) {
+            raxStop(&it);
+            break;
+        }
         unsigned char key[VSET_BUCKET_KEY_LEN] = {0};
         vsetBucket *time_bucket = it.data;
         int time_bucket_type = vsetBucketType(time_bucket);
@@ -1522,17 +1559,21 @@ static inline size_t vsetBucketRemoveExpired_RAX(vsetBucket **bucket, vsetGetExp
         size_t key_len = it.key_len;
         raxNode *node = it.node;
         raxStop(&it);
-        if (time_bucket_ts > now)
+        /* The key is the window end, and every entry of the bucket is >= key - VOLATILESET_BUCKET_INTERVAL_MAX
+         * (a key is a window end, or a split or relocated key at most one window end: see the bucket split code,
+         * which keeps every entry >= the window start of its key). So the bucket can hold a due
+         * entry only when its window start is <= now. Later keys have later windows, so stop there. */
+        if (time_bucket_ts - VOLATILESET_BUCKET_INTERVAL_MAX > now)
             break;
         switch (time_bucket_type) {
         case VSET_BUCKET_SINGLE:
-            count += vsetBucketRemoveExpired_SINGLE(&time_bucket, vsetGetExpiryZero, expiryFunc, now, max_count - count, ctx);
+            count += vsetBucketRemoveExpired_SINGLE(&time_bucket, getExpiry, expiryFunc, now, max_count - count, ctx);
             break;
         case VSET_BUCKET_VECTOR:
-            count += vsetBucketRemoveExpired_VECTOR(&time_bucket, vsetGetExpiryZero, expiryFunc, now, max_count - count, ctx);
+            count += vsetBucketRemoveExpired_VECTOR(&time_bucket, getExpiry, expiryFunc, now, max_count - count, ctx);
             break;
         case VSET_BUCKET_HT:
-            count += vsetBucketRemoveExpired_HASHTABLE(&time_bucket, vsetGetExpiryZero, expiryFunc, now, max_count - count, ctx);
+            count += vsetBucketRemoveExpired_HASHTABLE(&time_bucket, getExpiry, expiryFunc, now, max_count - count, ctx);
             break;
         default:
             panic("Cannot expire entries from bucket which is not single, vector or hashtable");
@@ -1541,11 +1582,12 @@ static inline size_t vsetBucketRemoveExpired_RAX(vsetBucket **bucket, vsetGetExp
             /* in case the bucket is freed, we can just remove it and continue to the next bucket. */
             raxRemove(buckets, key, key_len, NULL);
         } else {
-            /* in case the bucket still exists, it must be since we reached the max_count or stopped due to expiry function.
-             * So we save the new bucket to the rax and bail. */
+            /* The child stopped before max_count only when no due entry is left in this bucket. The bucket may still
+             * hold future entries (a straddling window), so it is saved and the scan moves on to the next key. */
             raxSetData(node, time_bucket);
-            break;
         }
+        memcpy(after, key, key_len);
+        after_len = key_len;
     }
     /* if all buckets are removed, */
     if (raxSize(buckets) == 0) {
@@ -2090,6 +2132,16 @@ size_t vsetRemoveExpired(vset *set, vsetGetExpiryFunc getExpiry, vsetExpiryFunc 
     assert(removed <= set->size);
     set->size -= removed;
     return removed;
+}
+
+/* vsetEarliestPossibleExpiry - A lower bound of the earliest expiry in a volatile set.
+ *
+ * For a RAX set the first key is a window end, and the window start (key - VOLATILESET_BUCKET_INTERVAL_MAX)
+ * is the bound of its entries. Other set types return vsetEstimatedEarliestExpiry(). A set is due
+ * (vsetRemoveExpired() may remove an entry) when this value is <= now. The set must not be empty. */
+long long vsetEarliestPossibleExpiry(vset *set, vsetGetExpiryFunc getExpiry) {
+    if (vsetBucketType(set->bucket) != VSET_BUCKET_RAX) return vsetEstimatedEarliestExpiry(set, getExpiry);
+    return vsetEstimatedEarliestExpiry(set, getExpiry) - VOLATILESET_BUCKET_INTERVAL_MAX;
 }
 
 /* vsetEstimatedEarliestExpiry - Estimate the earliest expiration time in a volatile set.
