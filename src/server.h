@@ -3056,6 +3056,13 @@ extern hashtableType zsetHashtableType;
 extern hashtableType kvstoreKeysHashtableType;
 extern hashtableType kvstoreExpiresHashtableType;
 extern double R_Zero, R_PosInf, R_NegInf, R_Nan;
+/* Per-hash metadata of a hashtable-encoded hash. 'tracked' is the cached expiry
+ * (in ms) the per-DB index is ordered by, or EXPIRY_NONE when the hash is not
+ * tracked. hashtableCreate zero-fills metadata, so creators must set it. */
+typedef struct hashHashtableMetadata {
+    vset set;
+    long long tracked;
+} hashHashtableMetadata;
 extern hashtableType hashHashtableType;
 extern hashtableType hashWithVolatileItemsHashtableType;
 extern dictType stringSetDictType;
@@ -3847,6 +3854,10 @@ long long hashTypeListpackGetExpiry(unsigned char *zl, unsigned char *vptr); /* 
 bool hashTypeListpackFieldIsValid(long long expiry);                         /* listpack mirror of validateEntry: is a field with this expiry visible now */
 void hashTypeFreeVolatileSet(robj *o);                                       /* needed only for freeHashObject */
 void hashTypeTrackEntry(robj *o, entry *entry);                              /* needed only for rdbLoadObject */
+long long hashTypeVolatileHeaderCount(const unsigned char *header);          /* count unpacked from a listpack header's payload */
+long long hashTypeGetTrackedExpiry(robj *o);                                 /* cached tracked expiry in ms, or EXPIRY_NONE */
+void hashTypeSetTrackedExpiry(robj *o, long long expiry);                    /* EXPIRY_NONE clears. Listpack rounds down to seconds and clamps */
+long long hashTypeEstimatedEarliestExpiry(robj *o);                          /* earliest field expiry in ms, or EXPIRY_NONE with no volatile fields */
 void hashTypeUpdateVolatileCount(robj *o, long delta);                       /* exported only for rdbLoadObject's HASH_2-to-listpack path */
 size_t hashTypeScanDefrag(robj *ob, size_t cursor, void *(*defragAlloc)(void *));
 size_t hashTypeDeleteExpiredFields(robj *o, mstime_t now, unsigned long max_fields, robj **out_fields);

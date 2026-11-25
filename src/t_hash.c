@@ -70,35 +70,65 @@ static vset *hashTypeGetVolatileSet(robj *o) {
     return vsetIsValid(set) ? set : NULL;
 }
 
+/* Listpack header layout. The single leading tagged entry carries an int64
+ * payload (stored << 31) | count:
+ *  - count: the number of fields carrying an expiry (at most 2^31 - 1).
+ *  - stored: 0 when the tracked-expiry cache is unset, otherwise the tracked
+ *    expiry in whole seconds plus one (at most 2^32 - 1).
+ * An unset header's payload equals its plain count, so RDB bytes are the same
+ * as for a count-only header. */
+#define HASH_HEADER_COUNT_BITS 31
+#define HASH_HEADER_COUNT_MASK ((1LL << HASH_HEADER_COUNT_BITS) - 1)
+#define HASH_HEADER_MAX_STORED_SECONDS ((1LL << 32) - 2)
+
+long long hashTypeVolatileHeaderCount(const unsigned char *header) {
+    return lpGetMetadataValue((unsigned char *)header) & HASH_HEADER_COUNT_MASK;
+}
+
+static long long hashTypeVolatileHeaderStored(const unsigned char *header) {
+    return lpGetMetadataValue((unsigned char *)header) >> HASH_HEADER_COUNT_BITS;
+}
+
+/* Write the header of a listpack hash with the given count and stored value,
+ * creating, replacing or removing it. A header with count 0 and stored 0 is
+ * removed. May reallocate the listpack. */
+static void hashTypeWriteHeader(robj *o, long long count, long long stored) {
+    unsigned char *zl = objectGetVal(o);
+    unsigned char *head = lpStart(zl);
+    int has_head = lpIsMetadata(head);
+    if (count == 0 && stored == 0) {
+        if (has_head) zl = lpRemoveMetadata(zl, head);
+    } else {
+        unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
+        uint64_t enclen;
+        lpEncodeIntegerGetType((stored << HASH_HEADER_COUNT_BITS) | count, intenc, &enclen);
+        /* head == lpStart(zl): replace the existing header in place, or insert
+         * a new one before the first physical entry / EOF. */
+        zl = lpInsertMetadata(zl, intenc, enclen, head, has_head ? LP_REPLACE : LP_BEFORE, NULL);
+    }
+    objectSetVal(o, zl);
+}
+
 /* Maintain the aggregate volatile-count header of a listpack-encoded hash.
  *
- * The header is a single tagged entry leading the listpack whose integer payload
- * is the number of fields carrying an expiry. It exists only while that
- * count is > 0: created on the 0->1 transition, updated in place, and deleted
- * on the 1->0 transition, so hashes without field TTLs pay nothing. All semantics
- * live here; the listpack layer only provides the positional primitive.
+ * The header is a single tagged entry leading the listpack (see the layout
+ * above). It is created on the 0->1 transition and updated in place. It is
+ * deleted when the count is 0 and the tracked cache is unset, so hashes
+ * without field TTLs pay nothing. A count-0 header with the cache set is kept
+ * until hashTypeSetTrackedExpiry clears it. The tracked bits are preserved
+ * when the count changes.
  *
  * Must be called after the mutation it accounts for; it may reallocate the
  * listpack, so callers must not reuse element pointers taken before it. */
 void hashTypeUpdateVolatileCount(robj *o, long delta) {
     if (delta == 0) return;
     serverAssert(objectGetEncoding(o) == OBJ_ENCODING_LISTPACK);
-    unsigned char *zl = objectGetVal(o);
-    unsigned char *head = lpStart(zl);
+    unsigned char *head = lpStart(objectGetVal(o));
     int has_head = lpIsMetadata(head);
-    long long count = (has_head ? lpGetMetadataValue(head) : 0) + delta;
-    serverAssert(count >= 0);
-    if (count == 0) {
-        if (has_head) zl = lpRemoveMetadata(zl, head);
-    } else {
-        unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
-        uint64_t enclen;
-        lpEncodeIntegerGetType(count, intenc, &enclen);
-        /* head == lpStart(zl): replace the existing header in place, or insert
-         * a new one before the first physical entry / EOF. */
-        zl = lpInsertMetadata(zl, intenc, enclen, head, has_head ? LP_REPLACE : LP_BEFORE, NULL);
-    }
-    objectSetVal(o, zl);
+    long long count = (has_head ? hashTypeVolatileHeaderCount(head) : 0) + delta;
+    long long stored = has_head ? hashTypeVolatileHeaderStored(head) : 0;
+    serverAssert(count >= 0 && count <= HASH_HEADER_COUNT_MASK);
+    hashTypeWriteHeader(o, count, stored);
 }
 
 /* Return the number of fields carrying an expiry, INCLUDING expired fields
@@ -110,7 +140,7 @@ long long hashTypeVolatileCount(robj *o) {
     if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         unsigned char *p = lpStart(objectGetVal(o));
         unsigned char *header = lpIsMetadata(p) ? p : NULL;
-        return header ? lpGetMetadataValue(header) : 0;
+        return header ? hashTypeVolatileHeaderCount(header) : 0;
     } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
         vset *set = hashTypeGetVolatileSet(o);
         return set ? (long long)vsetSize(set) : 0;
@@ -124,10 +154,11 @@ bool hashTypeHasVolatileFields(robj *o) {
 
     if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         /* O(1): the aggregate header exists iff at least one field carries
-         * an expiry. The one exception is the RDB_TYPE_HASH_2 loader, which
-         * appends field expiries inside its loop and installs the header only
-         * after it, so do not reach this from inside that loop. */
-        return lpIsMetadata(lpStart(objectGetVal(o)));
+         * an expiry. The header may outlive the count while the tracked cache
+         * is set, so read the count. The RDB_TYPE_HASH_2 loader appends field
+         * expiries inside its loop and installs the header only after it, so
+         * do not reach this from inside that loop. */
+        return hashTypeVolatileCount(o) > 0;
     }
 
     if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
@@ -136,6 +167,71 @@ bool hashTypeHasVolatileFields(robj *o) {
             return true;
     }
     return false;
+}
+
+/* Cached tracked expiry in ms, or EXPIRY_NONE. A listpack stores whole seconds
+ * plus one, so the value read back is the stored seconds times 1000. */
+long long hashTypeGetTrackedExpiry(robj *o) {
+    serverAssert(objectGetType(o) == OBJ_HASH);
+    if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+        unsigned char *head = lpStart(objectGetVal(o));
+        if (!lpIsMetadata(head)) return EXPIRY_NONE;
+        long long stored = hashTypeVolatileHeaderStored(head);
+        return stored == 0 ? EXPIRY_NONE : (stored - 1) * 1000;
+    } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
+        return ((hashHashtableMetadata *)hashtableMetadata(objectGetVal(o)))->tracked;
+    }
+    serverPanic("Unknown hash encoding");
+}
+
+/* Set the cached tracked expiry. EXPIRY_NONE clears it. A listpack rounds down
+ * to whole seconds and clamps to the largest storable value, which only lowers
+ * the value. Clearing the cache of a listpack with count 0 removes the header,
+ * and setting it on a listpack with no header creates one with count 0. */
+void hashTypeSetTrackedExpiry(robj *o, long long expiry) {
+    serverAssert(objectGetType(o) == OBJ_HASH);
+    if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+        unsigned char *head = lpStart(objectGetVal(o));
+        long long count = lpIsMetadata(head) ? hashTypeVolatileHeaderCount(head) : 0;
+        long long stored = 0;
+        if (expiry != EXPIRY_NONE) {
+            long long secs = expiry / 1000;
+            if (secs < 0) secs = 0;
+            if (secs > HASH_HEADER_MAX_STORED_SECONDS) secs = HASH_HEADER_MAX_STORED_SECONDS;
+            stored = secs + 1;
+        }
+        hashTypeWriteHeader(o, count, stored);
+    } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
+        ((hashHashtableMetadata *)hashtableMetadata(objectGetVal(o)))->tracked = expiry;
+    } else {
+        serverPanic("Unknown hash encoding");
+    }
+}
+
+/* Earliest field expiry in ms, or EXPIRY_NONE with no volatile fields. A
+ * hashtable asks the vset, which is approximate. A listpack scans its field
+ * expiries (at most hash-max-listpack-entries pairs), including fields that
+ * are expired but not yet reaped. */
+long long hashTypeEstimatedEarliestExpiry(robj *o) {
+    serverAssert(objectGetType(o) == OBJ_HASH);
+    if (!hashTypeHasVolatileFields(o)) return EXPIRY_NONE;
+    if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+        unsigned char *zl = objectGetVal(o);
+        long long min = EXPIRY_NONE;
+        unsigned char *fptr = lpFirst(zl);
+        while (fptr) {
+            unsigned char *vptr = lpNext(zl, fptr);
+            serverAssert(vptr != NULL);
+            long long expiry = hashTypeListpackGetExpiry(zl, vptr);
+            if (expiry != EXPIRY_NONE && (min == EXPIRY_NONE || expiry < min)) min = expiry;
+            fptr = lpNext(zl, vptr);
+        }
+        return min;
+    } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
+        vset *set = hashTypeGetVolatileSet(o);
+        return set ? vsetEstimatedEarliestExpiry(set, entryGetExpiryVsetFunc) : EXPIRY_NONE;
+    }
+    serverPanic("Unknown hash encoding");
 }
 
 /* Transient "ignore TTL" state for the listpack encoding. The hashtable
@@ -1018,6 +1114,8 @@ void hashTypeConvertListpack(robj *o, int enc) {
         bool has_volatile = false;
 
         hashtable *ht = hashtableCreate(&hashHashtableType);
+        /* Carry the tracked cache over, converting seconds to ms once here. */
+        ((hashHashtableMetadata *)hashtableMetadata(ht))->tracked = hashTypeGetTrackedExpiry(o);
 
         /* Presize the hashtable to avoid rehashing */
         hashtableExpand(ht, hashTypeLength(o));
@@ -1107,8 +1205,11 @@ robj *hashTypeDup(robj *o) {
         memcpy(new_zl, zl, sz);
         hobj = createObject(OBJ_HASH, new_zl);
         hobj->encoding = OBJ_ENCODING_LISTPACK;
+        /* The copy is not in the index: reset the tracked cache copied above. */
+        hashTypeSetTrackedExpiry(hobj, EXPIRY_NONE);
     } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
         hashtable *ht = hashtableCreate(&hashHashtableType);
+        ((hashHashtableMetadata *)hashtableMetadata(ht))->tracked = EXPIRY_NONE;
         hashtableExpand(ht, hashtableSize((const hashtable *)objectGetVal(o)));
         hobj = createObject(OBJ_HASH, ht);
         hobj->encoding = OBJ_ENCODING_HASHTABLE;

@@ -2113,7 +2113,7 @@ static int _lpEntryValidation(unsigned char *p, unsigned int head_count, void *u
     if (lpIsMetadata(p)) {
         if (!data->allow_metadata) return 0;
         if (data->entries_seen == 0)
-            data->expected_volatile = lpGetMetadataValue(p);
+            data->expected_volatile = hashTypeVolatileHeaderCount(p);
         else
             data->seen_volatile++;
         data->entries_seen++;
