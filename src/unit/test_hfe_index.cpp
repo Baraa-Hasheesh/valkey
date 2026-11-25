@@ -111,6 +111,38 @@ class HfeIndexTest : public ::testing::Test {
         EXPECT_TRUE(strstr(err, needle) != NULL) << err;
         sdsfree(err);
     }
+
+    /* Scenario 4 (requeue, importing form): a due field of a hash in an importing
+     * slot is not reclaimed by the FIELDS loop. The hash is re-queued at
+     * now + ACTIVE_EXPIRE_REQUEUE_MS, before any cache write. The later reclaim
+     * after the import is covered by the cluster test. */
+    void runImportingRequeue(bool as_hashtable) {
+        /* activeExpireFieldsDb reads the clock through getMonotonicUs, set by monotonicInit. */
+        monotonicInit();
+        robj *o = newHash("h1", as_hashtable);
+        int didx = getKVStoreIndexForKey(objectGetKey(o));
+        /* The importing flag is set only on an empty slot, so set it before the hash joins the DB. */
+        kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 1);
+        giveToKeyspace(o);
+        dbIndexTrack(db, o);
+        mstime_t saved = server.mstime;
+
+        /* newHash sets f1 at mstime() + HFE_IDX_TTL, so f1 is due at that time. */
+        mstime_t due_now = mstime() + HFE_IDX_TTL + 1000;
+        server.mstime = due_now;
+
+        long visited = 0, reclaimed = 0;
+        activeExpireFieldsDb(db, getMonotonicUs(), 1000000000LL, &visited, &reclaimed);
+        EXPECT_EQ(visited, 1);
+        EXPECT_EQ(reclaimed, 0);
+        EXPECT_EQ(hashTypeLength(o), 2u);
+        EXPECT_EQ(hashTypeGetTrackedExpiry(o), due_now + ACTIVE_EXPIRE_REQUEUE_MS);
+        expectCheckOk();
+
+        /* Restore the state the import left: clear the flag and the test clock. */
+        kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 0);
+        server.mstime = saved;
+    }
 };
 
 /* Scenario 11: a new DB has an empty index, and the fixture frees it. */
@@ -750,4 +782,13 @@ TEST_F(HfeIndexTest, DefragWalkMovesBucketsKeepsEntries) {
     zfree(after);
     zfree(hs);
     zfree(exps);
+}
+
+/* Scenario 4 (requeue, importing): listpack and hashtable forms. */
+TEST_F(HfeIndexTest, FieldsLoopRequeuesImportingListpackHash) {
+    runImportingRequeue(false);
+}
+
+TEST_F(HfeIndexTest, FieldsLoopRequeuesImportingHashtableHash) {
+    runImportingRequeue(true);
 }

@@ -75,6 +75,7 @@ unsigned int kvstoreHashtableSampleEntries(kvstore *kvs, int didx, void **dst, u
 bool kvstoreHashtableExpand(kvstore *kvs, int didx, unsigned long size);
 bool kvstoreHashtableTryExpand(kvstore *kvs, int didx, unsigned long size);
 void kvstoreSetIsImporting(kvstore *kvs, int didx, int is_importing);
+int kvstoreIsImporting(kvstore *kvs, int didx);
 unsigned long kvstoreHashtableScanDefrag(kvstore *kvs,
                                          int didx,
                                          unsigned long v,
