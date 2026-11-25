@@ -4109,7 +4109,6 @@ void lazyfreeResetStats(void);
 void freeObjAsync(robj *key, robj *obj, int dbid);
 void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 void freePendingReplDataBufAsync(list *pending_repl_data_blocks);
-void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o);
 void dbTrackKeyWithVolatileItems(serverDb *db, robj *o);
 /* Index entries are robj pointers with the low bit set: a vset entry must be odd,
  * and robj pointers are even. Every vset callback untags first. */
@@ -4122,7 +4121,7 @@ void dbIndexUntrack(serverDb *db, robj *o);
 bool dbIndexUntrackAt(serverDb *db, robj *o, long long tracked);
 sds hfeIndexCheckDb(serverDb *db);
 sds hfeIndexCheck(void);
-void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o);
+void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o, bool had_volatile, long long tracked_before);
 
 /* API to get key arguments from commands */
 #define GET_KEYSPEC_DEFAULT 0
