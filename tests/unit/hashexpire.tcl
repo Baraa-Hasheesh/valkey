@@ -5810,3 +5810,174 @@ start_server {tags {"hashexpire"}} {
         assert_equal 1 [get_keys_with_volatile_items r]
     }
 }
+
+####### Volatile index consistency (DEBUG VOLATILE-INDEX-CHECK) #######
+
+proc assert_volatile_index_ok {r} {
+    assert_equal OK [$r DEBUG VOLATILE-INDEX-CHECK]
+}
+
+proc set_hash_encoding_for_index_test {r enc} {
+    if {$enc eq "listpack"} {
+        $r config set hash-max-listpack-entries 128
+    } else {
+        $r config set hash-max-listpack-entries 0
+    }
+}
+
+start_server {tags {"hashexpire"}} {
+    foreach enc {listpack hashtable} {
+        test "Volatile index check ($enc): HSETEX, HEXPIRE, HGETEX, HPERSIST, HDEL, HINCRBY keep the index consistent" {
+            r flushall
+            set_hash_encoding_for_index_test r $enc
+            r hsetex h EX 1000 FIELDS 2 f1 v1 f2 v2
+            assert_encoding $enc h
+            assert_volatile_index_ok r
+
+            # Move the earliest TTL earlier, then later (reposition both ways)
+            r hexpire h 500 FIELDS 1 f1
+            assert_volatile_index_ok r
+            r hexpire h 50 FIELDS 1 f1
+            assert_volatile_index_ok r
+            r hexpire h 90000 FIELDS 1 f1
+            assert_volatile_index_ok r
+            r hpexpire h 40000 FIELDS 1 f1
+            assert_volatile_index_ok r
+            r hexpireat h [expr {[clock seconds] + 300}] FIELDS 1 f2
+            assert_volatile_index_ok r
+
+            # HGETEX with EX and PX, then PERSIST
+            r hgetex h EX 200 FIELDS 1 f2
+            assert_volatile_index_ok r
+            r hgetex h PX 100000 FIELDS 1 f1
+            assert_volatile_index_ok r
+            r hgetex h PERSIST FIELDS 1 f1
+            assert_volatile_index_ok r
+            r hpersist h FIELDS 1 f2
+            assert_volatile_index_ok r
+
+            # Re-add a TTL after the hash has no volatile field, then HINCRBY on a TTL field
+            r hset h n 1
+            r hexpire h 300 FIELDS 1 n
+            assert_volatile_index_ok r
+            r hincrby h n 5
+            assert_volatile_index_ok r
+            assert_range [lindex [r httl h FIELDS 1 n] 0] 1 300
+
+            # Delete the field with the earliest TTL, then all fields
+            r hdel h n
+            assert_volatile_index_ok r
+            r hdel h f2
+            assert_volatile_index_ok r
+            r hdel h f1
+            assert_volatile_index_ok r
+            assert_equal 0 [r exists h]
+        }
+
+        test "Volatile index check ($enc): active expiry removes the last volatile field and the index follows" {
+            r flushall
+            set_hash_encoding_for_index_test r $enc
+            r DEBUG SET-ACTIVE-EXPIRE 1
+            r hsetex h PX 100 FIELDS 2 f1 v1 f2 v2
+            assert_volatile_index_ok r
+            wait_for_condition 50 100 {
+                [r exists h] == 0
+            } else {
+                fail "Hash with expired fields was not removed"
+            }
+            assert_volatile_index_ok r
+        }
+
+        test "Volatile index check ($enc): whole-DB operations keep the index consistent" {
+            r flushall
+            set_hash_encoding_for_index_test r $enc
+            r hsetex h EX 1000 FIELDS 1 f1 v1
+            r hset p x 1
+            r hexpire p 800 FIELDS 1 x
+            assert_volatile_index_ok r
+
+            r rename h h2
+            assert_volatile_index_ok r
+            assert_range [lindex [r httl h2 FIELDS 1 f1] 0] 1 1000
+
+            r copy h2 h3
+            assert_volatile_index_ok r
+            assert_range [lindex [r httl h3 FIELDS 1 f1] 0] 1 1000
+
+            r move h3 9
+            assert_volatile_index_ok r
+            r select 9
+            assert_range [lindex [r httl h3 FIELDS 1 f1] 0] 1 1000
+            r flushdb async
+            r select 0
+            assert_volatile_index_ok r
+
+            r swapdb 0 1
+            assert_volatile_index_ok r
+            r swapdb 0 1
+            assert_volatile_index_ok r
+
+            r debug reload
+            assert_volatile_index_ok r
+            assert_range [lindex [r httl h2 FIELDS 1 f1] 0] 1 1000
+            assert_range [lindex [r httl p FIELDS 1 x] 0] 1 800
+
+            r flushall async
+            assert_volatile_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+
+            r hsetex h EX 1000 FIELDS 1 f1 v1
+            assert_volatile_index_ok r
+            r flushall
+            assert_volatile_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+        }
+
+        test "Volatile index check ($enc): DEBUG RELOAD keeps the TTL'd hash set and the index" {
+            r flushall
+            set_hash_encoding_for_index_test r $enc
+            r hsetex a EX 1000 FIELDS 1 f1 v1
+            r hsetex b PX 900000 FIELDS 2 f1 v1 f2 v2
+            r hset c f1 v1
+            set before [list [r httl a FIELDS 1 f1] [r httl b FIELDS 2 f1 f2] [r httl c FIELDS 1 f1]]
+            set keys_before [get_keys_with_volatile_items r]
+            r debug reload
+            assert_volatile_index_ok r
+            assert_equal $before [list [r httl a FIELDS 1 f1] [r httl b FIELDS 2 f1 f2] [r httl c FIELDS 1 f1]]
+            assert_equal $keys_before [get_keys_with_volatile_items r]
+        }
+    }
+}
+
+start_server {tags {"hashexpire"}} {
+    start_server {} {
+        set primary [srv -1 client]
+        set primary_host [srv -1 host]
+        set primary_port [srv -1 port]
+        set replica [srv 0 client]
+
+        test {Volatile index check: replica passes after replicated volatile writes} {
+            set_hash_encoding_for_index_test $primary listpack
+            $primary FLUSHALL
+            $replica replicaof $primary_host $primary_port
+            wait_for_condition 50 100 {
+                [string match {*master_link_status:up*} [$replica info replication]]
+            } else {
+                fail "Replica did not link"
+            }
+            $primary hsetex hl EX 1000 FIELDS 2 f1 v1 f2 v2
+            $primary hexpire hl 50 FIELDS 1 f1
+            $primary hsetex hh PX 900000 FIELDS 1 f1 v1
+            $primary config set hash-max-listpack-entries 0
+            $primary hsetex hht EX 2000 FIELDS 1 f1 v1
+            $primary hpersist hl FIELDS 1 f2
+            $primary hdel hh f1
+            wait_for_ofs_sync $primary $replica
+            assert_volatile_index_ok $primary
+            assert_volatile_index_ok $replica
+            assert_equal [$primary httl hl FIELDS 2 f1 f2] [$replica httl hl FIELDS 2 f1 f2]
+            assert_equal [$primary httl hht FIELDS 1 f1] [$replica httl hht FIELDS 1 f1]
+            $primary config set hash-max-listpack-entries 128
+        }
+    }
+}
