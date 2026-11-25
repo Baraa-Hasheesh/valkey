@@ -27,6 +27,12 @@ proc hfe_gate_align_to_window_start {} {
     }
 }
 
+# Server-wide count of expired hash fields, from INFO stats.
+proc hfe_gate_expired_fields {} {
+    regexp {expired_fields:(\d+)} [r info stats] -> v
+    return $v
+}
+
 # Number of hashes under prefix:0..n-1 that still hold a field.
 proc hfe_gate_fields_left {prefix n} {
     set left 0
@@ -71,6 +77,68 @@ start_server {tags {"hashexpire external:skip"}} {
         assert_equal 1 [r hexists far:0 f]
         assert_equal 1 [r hexists far:199 f]
         assert_equal OK [r debug hfe-index-check]
+    }
+
+    test {FIELDS gate: due hashes among 5000 far hashes in an open RAX window are reclaimed at their expiry} {
+        r flushall
+        r debug set-active-expire 1
+        # Far more far-future hashes than key sampling visits in 2000 ms, so
+        # only the index front can find the due ones in time.
+        r deferred 1
+        for {set i 0} {$i < 5000} {incr i} {
+            r hsetex far:$i PX 86400000 FIELDS 1 f v
+        }
+        for {set i 0} {$i < 5000} {incr i} {
+            r read
+        }
+        r deferred 0
+        hfe_gate_align_to_window_start
+        for {set i 0} {$i < 10} {incr i} {
+            r hsetex due:$i PX 100 FIELDS 1 f v
+        }
+        set written [hfe_gate_now_ms]
+        # Poll DBSIZE (it does not touch the due keys): a due hash is deleted
+        # once its only field is reclaimed.
+        set deadline [expr {[clock milliseconds] + 10000}]
+        while {[r dbsize] != 5000 && [clock milliseconds] < $deadline} {
+            after 10
+        }
+        set done [hfe_gate_now_ms]
+        set left [expr {[r dbsize] - 5000}]
+        if {$left != 0 || $done - $written > 2000} {
+            fail "due fields reclaimed late: remaining=$left, reclaim delay=[expr {$done - $written}] ms from write"
+        }
+        assert_equal 1 [r hexists far:0 f]
+        assert_equal 1 [r hexists far:4999 f]
+    }
+
+    test {FIELDS gate: a due field in a hashtable hash with a RAX field set is reclaimed at its expiry} {
+        r flushall
+        r debug set-active-expire 1
+        set orig [lindex [r config get hash-max-listpack-entries] 1]
+        r config set hash-max-listpack-entries 2
+        # 200 fields with a 24 h TTL make the field set a RAX vset, and the
+        # hashtable encoding (limit 2) keeps the hash out of the listpack path.
+        set args [list h1 PX 86400000 FIELDS 200]
+        for {set i 0} {$i < 200} {incr i} {
+            lappend args f$i v
+        }
+        r hsetex {*}$args
+        hfe_gate_align_to_window_start
+        set before [hfe_gate_expired_fields]
+        set written [hfe_gate_now_ms]
+        r hsetex h1 PX 100 FIELDS 1 due v
+        # HEXISTS would lazily expire the due field, so poll the stat instead.
+        set deadline [expr {[clock milliseconds] + 10000}]
+        while {[hfe_gate_expired_fields] == $before && [clock milliseconds] < $deadline} {
+            after 10
+        }
+        set done [hfe_gate_now_ms]
+        r config set hash-max-listpack-entries $orig
+        if {[hfe_gate_expired_fields] == $before || $done - $written > 2000} {
+            fail "due field in a hashtable hash reclaimed late: [expr {$done - $written}] ms from write"
+        }
+        assert_equal 200 [r hlen h1]
     }
 
     test {FIELDS gate: a field with +3000 ms stays until about its expiry in the same window} {

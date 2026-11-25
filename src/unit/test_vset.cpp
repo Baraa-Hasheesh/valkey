@@ -1499,3 +1499,23 @@ TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontRemoveMinimumEntry) {
      * owned by this test (the callback does not free them). */
     for (int i = n1; i < n1 + n3; i++) mockFreeEntry(entries[i]);
 }
+
+/* Straddling RAX child VECTOR bucket. The bucket is not sorted, so a due entry
+ * pushed after two future entries must still be removed at its expiry, and not
+ * wait behind the future entries until the window end. */
+TEST_F(VsetTest, TestVsetRaxStraddlingUnsortedVectorDueAfterFuture) {
+    vset set;
+    vsetInit(&set);
+    mock_entry *entries[130];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "far", 127, STRADDLE_FAR);
+    straddle_add(&set, entries, &idx, "fut", 2, STRADDLE_LATER);
+    straddle_add(&set, entries, &idx, "due", 1, STRADDLE_DUE);
+    long long now = STRADDLE_NOW;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    EXPECT_EQ(removed, (size_t)1);
+    EXPECT_TRUE(straddle_was_removed(entries[129]));
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}

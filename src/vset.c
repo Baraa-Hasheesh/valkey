@@ -1570,6 +1570,11 @@ static inline size_t vsetBucketRemoveExpired_RAX(vsetBucket **bucket, vsetGetExp
             count += vsetBucketRemoveExpired_SINGLE(&time_bucket, getExpiry, expiryFunc, now, max_count - count, ctx);
             break;
         case VSET_BUCKET_VECTOR:
+            /* A child vector is not kept sorted, and a straddling window can hold a future entry before a due one.
+             * Sort it so the VECTOR scan, which stops at the first future entry, sees every due entry. */
+            vsetSetExpiryGetter(getExpiry);
+            pvSort(vsetBucketVector(time_bucket), vsetCompareEntries);
+            vsetUnsetExpiryGetter();
             count += vsetBucketRemoveExpired_VECTOR(&time_bucket, getExpiry, expiryFunc, now, max_count - count, ctx);
             break;
         case VSET_BUCKET_HT:
@@ -2136,12 +2141,43 @@ size_t vsetRemoveExpired(vset *set, vsetGetExpiryFunc getExpiry, vsetExpiryFunc 
 
 /* vsetEarliestPossibleExpiry - A lower bound of the earliest expiry in a volatile set.
  *
- * For a RAX set the first key is a window end, and the window start (key - VOLATILESET_BUCKET_INTERVAL_MAX)
- * is the bound of its entries. Other set types return vsetEstimatedEarliestExpiry(). A set is due
- * (vsetRemoveExpired() may remove an entry) when this value is <= now. The set must not be empty. */
+ * For a RAX set the bound is the smaller of the earliest expiry of the first bucket (exact for a single or vector
+ * bucket, the tracked minimum for a hashtable bucket) and the window start of the second bucket (its entries are
+ * >= key - VOLATILESET_BUCKET_INTERVAL_MAX, which can be earlier than the first bucket's entries when the keys are
+ * closer than one window). Other set types return vsetEstimatedEarliestExpiry(). A set is due (vsetRemoveExpired()
+ * may remove an entry) when this value is <= now. The set must not be empty. */
 long long vsetEarliestPossibleExpiry(vset *set, vsetGetExpiryFunc getExpiry) {
     if (vsetBucketType(set->bucket) != VSET_BUCKET_RAX) return vsetEstimatedEarliestExpiry(set, getExpiry);
-    return vsetEstimatedEarliestExpiry(set, getExpiry) - VOLATILESET_BUCKET_INTERVAL_MAX;
+    raxIterator it;
+    raxStart(&it, vsetBucketRax(set->bucket));
+    raxSeek(&it, "^", NULL, 0);
+    assert(raxNext(&it));
+    vsetBucket *first = it.data;
+    long long bound = LLONG_MAX;
+    switch (vsetBucketType(first)) {
+    case VSET_BUCKET_SINGLE:
+        bound = getExpiry(vsetBucketSingle(first));
+        break;
+    case VSET_BUCKET_VECTOR: {
+        pVector *pv = vsetBucketVector(first);
+        for (uint32_t i = 0; i < pvLen(pv); i++) {
+            long long expiry = getExpiry(pvGet(pv, i));
+            if (expiry < bound) bound = expiry;
+        }
+        break;
+    }
+    case VSET_BUCKET_HT:
+        bound = *vsetHashtableMinExpiry(vsetBucketHashtable(first));
+        break;
+    default:
+        panic("Unsupported bucket type in vsetEarliestPossibleExpiry");
+    }
+    if (raxNext(&it)) {
+        long long window_start = decodeExpiryKey(it.key) - VOLATILESET_BUCKET_INTERVAL_MAX;
+        if (window_start < bound) bound = window_start;
+    }
+    raxStop(&it);
+    return bound;
 }
 
 /* vsetEstimatedEarliestExpiry - Estimate the earliest expiration time in a volatile set.
