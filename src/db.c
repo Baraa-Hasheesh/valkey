@@ -561,6 +561,69 @@ void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o) {
     kvstoreHashtableDelete(db->keys_with_volatile_items, dict_index, objectGetKey(o));
 }
 
+/* Per-DB index of hashes with volatile fields, ordered by each hash's tracked
+ * expiry (the cache read by hashTypeGetTrackedExpiry). These four helpers are the
+ * only way to change the index or the cache. The cache must be written before
+ * the vset call, because the vset reads the position through the callback. */
+static long long dbIndexGetExpiry(const void *entry) {
+    return hashTypeGetTrackedExpiry(dbIndexUntag(entry));
+}
+
+/* Add the hash to the index, or move it earlier when its earliest field expiry
+ * is before the cached value. Idempotent. The hash must have volatile fields. */
+void dbIndexTrack(serverDb *db, robj *o) {
+    serverAssert(objectGetKey(o) && hashTypeHasVolatileFields(o));
+    kvstoreHashtableAdd(db->keys_with_volatile_items, getKVStoreIndexForKey(objectGetKey(o)), o);
+    long long estimate = hashTypeGetEarliestExpiry(o);
+    long long cache = hashTypeGetTrackedExpiry(o);
+    if (cache == VOLATILE_TRACKED_NOT_INDEXED) {
+        hashTypeSetTrackedExpiry(o, estimate);
+        bool added = vsetAddEntry(&db->volatile_items_by_expiry, dbIndexGetExpiry, dbIndexTag(o));
+        serverAssert(added);
+    } else if (estimate < cache) {
+        hashTypeSetTrackedExpiry(o, estimate);
+        bool updated = vsetUpdateEntry(&db->volatile_items_by_expiry, dbIndexGetExpiry, dbIndexTag(o), dbIndexTag(o),
+                                       cache, estimate);
+        serverAssert(updated);
+    }
+}
+
+/* Add a hash that the caller knows is not in the index, filed under 'expiry'.
+ * With VOLATILE_TRACKED_NOT_INDEXED only the cache is written. */
+void dbIndexTrackAt(serverDb *db, robj *o, long long expiry) {
+    serverAssert(objectGetKey(o) && hashTypeHasVolatileFields(o));
+    kvstoreHashtableAdd(db->keys_with_volatile_items, getKVStoreIndexForKey(objectGetKey(o)), o);
+    hashTypeSetTrackedExpiry(o, expiry);
+    if (expiry != VOLATILE_TRACKED_NOT_INDEXED) {
+        bool added = vsetAddEntry(&db->volatile_items_by_expiry, dbIndexGetExpiry, dbIndexTag(o));
+        serverAssert(added);
+    }
+}
+
+/* Remove the hash using its current cache. Only valid while the hash still has
+ * its cache, see dbIndexUntrackAt() for the other case. */
+void dbIndexUntrack(serverDb *db, robj *o) {
+    dbIndexUntrackAt(db, o, hashTypeGetTrackedExpiry(o));
+}
+
+/* Remove the hash from the kvstore and, when 'tracked' is not the sentinel,
+ * from the index. 'tracked' must be read before the write that may drop the
+ * last volatile field, since a listpack loses its cache with its header and a
+ * hashtable with its vset. Returns false when the hash was not in the index
+ * under 'tracked', which callers treat as a bug and must assert on right away:
+ * the kvstore entry and the cache are cleared even when false. */
+bool dbIndexUntrackAt(serverDb *db, robj *o, long long tracked) {
+    serverAssert(objectGetKey(o));
+    kvstoreHashtableDelete(db->keys_with_volatile_items, getKVStoreIndexForKey(objectGetKey(o)), objectGetKey(o));
+    bool removed = true;
+    if (tracked != VOLATILE_TRACKED_NOT_INDEXED) {
+        removed = vsetRemoveEntryWithExpiry(&db->volatile_items_by_expiry, dbIndexGetExpiry, dbIndexTag(o), tracked);
+    }
+    /* A hash that still has a cache (it still has volatile fields) is now out of the index. */
+    if (hashTypeHasVolatileFields(o)) hashTypeSetTrackedExpiry(o, VOLATILE_TRACKED_NOT_INDEXED);
+    return removed;
+}
+
 /* Delete a key, value, and associated expiration entry if any, from the DB */
 int dbSyncDelete(serverDb *db, robj *key) {
     return dbGenericDelete(db, key, 0, DB_FLAG_KEY_DELETED);

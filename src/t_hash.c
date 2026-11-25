@@ -260,6 +260,31 @@ void hashTypeFreeVolatileSet(robj *o) {
     hashTypeIgnoreTTL(o, true, NULL);
 }
 
+/* Lower bound of the earliest field expiry, the value the index files a hash
+ * under: the exact minimum for a listpack, and vsetEstimatedEarliestExpiry() for
+ * a hashtable (the first bucket end when its vset is a RAX). Expired fields that
+ * are not reaped yet count. Returns VOLATILE_TRACKED_NOT_INDEXED when the hash
+ * has no volatile fields. */
+long long hashTypeGetEarliestExpiry(robj *o) {
+    serverAssert(objectGetType(o) == OBJ_HASH);
+    if (!hashTypeHasVolatileFields(o)) return VOLATILE_TRACKED_NOT_INDEXED;
+    if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE)
+        return vsetEstimatedEarliestExpiry(hashTypeGetVolatileSet(o), entryGetExpiryVsetFunc);
+
+    long long min = VOLATILE_TRACKED_NOT_INDEXED;
+    hashTypeIterator hi;
+    bool prev_state = false;
+    hashTypeIgnoreTTL(o, true, &prev_state);
+    hashTypeInitIterator(o, &hi);
+    while (hashTypeNext(&hi) != C_ERR) {
+        long long expiry = hashTypeCurrentExpiry(o, &hi);
+        if (expiry != EXPIRY_NONE && (min == VOLATILE_TRACKED_NOT_INDEXED || expiry < min)) min = expiry;
+    }
+    hashTypeResetIterator(&hi);
+    hashTypeIgnoreTTL(o, prev_state, NULL);
+    return min;
+}
+
 void hashTypeTrackEntry(robj *o, entry *entry) {
     vset *set;
     if (hashTypeHasVolatileFields(o)) {
