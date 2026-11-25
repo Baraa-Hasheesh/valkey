@@ -5699,3 +5699,382 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
         }
     }
 }
+
+# ---------------------------------------------------------------------------
+# HFE index: membership of volatile hashes in the per-DB index. DEBUG
+# HFE-INDEX-CHECK compares the index with the keyspace and replies OK only
+# when they agree. Every test runs the check after its write.
+# ---------------------------------------------------------------------------
+
+proc hfe_index_ok {r} {
+    # Report a failed check as an assertion, so the other tests still run.
+    if {[catch {$r debug hfe-index-check} res]} {
+        fail "HFE index check failed: $res"
+    }
+    assert_equal OK $res
+}
+
+proc hfe_index_setup_enc {r enc} {
+    $r flushall
+    # 3 volatile fields in every test. A limit of 2 forces the hashtable encoding.
+    if {$enc eq "hashtable"} {
+        $r config set hash-max-listpack-entries 2
+    } else {
+        $r config set hash-max-listpack-entries 128
+    }
+}
+
+start_server {tags {"hashexpire external:skip"}} {
+    test {HFE index: HSETEX with a TTL adds the hash to the index} {
+        r flushall
+        r hsetex h PX 60000 FIELDS 1 f v
+        hfe_index_ok r
+        assert_equal 1 [r exists h]
+    }
+
+    test {HFE index: HSET without TTL keeps the hash out of the index} {
+        r flushall
+        r hset h a 1
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index: SET over a volatile hash removes it from the index} {
+        r flushall
+        r hsetex h PX 60000 FIELDS 1 f v
+        r set h str
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index: PEXPIRE moves a volatile hash and keeps it indexed} {
+        r flushall
+        r hsetex h PX 60000 FIELDS 1 f v
+        r pexpire h 100000
+        hfe_index_ok r
+        assert_equal 1 [r exists h]
+    }
+
+    test {HFE index: RENAME and MOVE keep the index valid} {
+        r flushall
+        r hsetex h PX 60000 FIELDS 1 f v
+        r rename h h2
+        hfe_index_ok r
+        r move h2 10
+        hfe_index_ok r
+        r select 10
+        assert_equal 1 [r exists h2]
+        hfe_index_ok r
+        r select 9
+    }
+
+    test {HFE index: RESTORE REPLACE over a volatile hash indexes the new payload} {
+        r flushall
+        r hsetex src PX 100000 FIELDS 1 f v
+        set payload [r dump src]
+        # Delete src, so the only volatile hash left is h. RESTORE builds a fresh
+        # object with refcount 1 and dbSetValue takes the swap branch (scenario 23).
+        r del src
+        r hsetex h PX 60000 FIELDS 1 g w
+        r restore h 0 $payload REPLACE
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        # The payload's TTL (about 100 s) is in use, not the old 60 s.
+        assert_morethan [r hpttl h FIELDS 1 f] 60000
+    }
+
+    test {HFE index: RESTORE REPLACE with a non-volatile payload removes the old entry} {
+        r flushall
+        r hset src a 1
+        set payload [r dump src]
+        r hsetex h PX 60000 FIELDS 1 g w
+        r restore h 0 $payload REPLACE
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index: SWAPDB keeps the index valid on both DBs} {
+        r flushall
+        for {set i 0} {$i < 500} {incr i} {
+            r hsetex "h$i" PX 60000 FIELDS 1 f v
+        }
+        r select 10
+        for {set i 0} {$i < 5} {incr i} {
+            r hsetex "g$i" PX 60000 FIELDS 1 f v
+        }
+        r select 9
+        r swapdb 9 10
+        hfe_index_ok r
+        r swapdb 9 10
+        hfe_index_ok r
+    }
+
+    test {HFE index: FLUSHDB ASYNC empties the index and later adds work} {
+        r flushall
+        r config set lazyfree-lazy-user-flush yes
+        for {set i 0} {$i < 1000} {incr i} {
+            r hsetex "h$i" PX 60000 FIELDS 1 f v
+        }
+        r flushdb async
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+        r hsetex newh PX 60000 FIELDS 1 f v
+        hfe_index_ok r
+        r config set lazyfree-lazy-user-flush no
+    }
+
+    test {HFE index: FLUSHALL sync and ASYNC keep the index valid} {
+        r flushall
+        r hsetex h PX 60000 FIELDS 1 f v
+        r flushall
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+        r hsetex h PX 60000 FIELDS 1 f v
+        r flushall async
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index: DEBUG RELOAD rebuilds the index and keeps TTLs} {
+        r flushall
+        # Limit 2 for the whole test: hl (2 fields) stays a listpack and ht
+        # (3 fields) is a hashtable, both before and after the reload.
+        r config set hash-max-listpack-entries 2
+        r hsetex hl PX 60000 FIELDS 2 f1 v1 f2 v2
+        r hsetex ht PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+        assert_equal listpack [r object encoding hl]
+        assert_equal hashtable [r object encoding ht]
+        hfe_index_ok r
+        r debug reload
+        assert_equal listpack [r object encoding hl]
+        assert_equal hashtable [r object encoding ht]
+        hfe_index_ok r
+        assert_morethan [r httl hl FIELDS 1 f1] 0
+        assert_morethan [r httl ht FIELDS 1 f1] 0
+        assert_equal 2 [get_keys_with_volatile_items r]
+        r config set hash-max-listpack-entries 128
+    }
+
+    test {HFE index: DEBUG LOADAOF keeps the index valid} {
+        r flushall
+        r config set appendonly yes
+        waitForBgrewriteaof r
+        r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+        r debug loadaof
+        hfe_index_ok r
+        assert_morethan [r httl h FIELDS 1 f1] 0
+        r config set appendonly no
+    }
+}
+
+start_server {tags {"hashexpire external:skip"}} {
+    foreach enc {listpack hashtable} {
+        test "HFE index: HPERSIST of every volatile field removes the hash ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            hfe_index_ok r
+            assert_equal 1 [r hpersist h FIELDS 1 f1]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+            r hpersist h FIELDS 2 f2 f3
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index: HPERSIST of one of several volatile fields keeps the hash indexed ($enc)" {
+            # Middle step of scenario 3: two volatile fields are left after the
+            # first HPERSIST, and one is left after the second. The hash stays
+            # counted and the check replies OK both times.
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            assert_equal 1 [r hpersist h FIELDS 1 f1]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+            assert_equal 1 [r hpersist h FIELDS 1 f2]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+            assert_morethan [r httl h FIELDS 1 f3] 0
+        }
+
+        test "HFE index: RESTORE REPLACE over a volatile hash indexes the new payload ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex src PX 100000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            set payload [r dump src]
+            r del src
+            r hsetex h PX 60000 FIELDS 3 g1 w1 g2 w2 g3 w3
+            r restore h 0 $payload REPLACE
+            assert_equal $enc [r object encoding h]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+            assert_morethan [r hpttl h FIELDS 1 f1] 60000
+        }
+
+        test "HFE index: HPERSIST then HEXPIRE re-adds the hash ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            r hpersist h FIELDS 3 f1 f2 f3
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+            r hexpire h 60000 FIELDS 1 f1
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index: HDEL of the last volatile field keeps the plain fields ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hset h plain 1
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            assert_equal 3 [r hdel h f1 f2 f3]
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+            assert_equal 1 [r exists h]
+        }
+
+        test "HFE index: HDEL of every volatile field in one command removes the key ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            assert_equal 3 [r hdel h f1 f2 f3]
+            assert_equal 0 [r exists h]
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+            r hsetex other PX 60000 FIELDS 1 f v
+            hfe_index_ok r
+        }
+
+        test "HFE index: HDEL one field per command removes the key on the last one ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            assert_equal 1 [r hdel h f1]
+            hfe_index_ok r
+            assert_equal 1 [r hdel h f2]
+            hfe_index_ok r
+            assert_equal 1 [r hdel h f3]
+            hfe_index_ok r
+            assert_equal 0 [r exists h]
+            assert_equal 0 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index: HGETDEL of every volatile field removes the key ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            assert_equal {v1 v2 v3} [r hgetdel h FIELDS 3 f1 f2 f3]
+            assert_equal 0 [r exists h]
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+            r hsetex h PX 60000 FIELDS 1 f v
+            hfe_index_ok r
+        }
+
+        test "HFE index: DEL removes a volatile hash ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            r del h
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index: COPY of a volatile hash is tracked, and DEL of the copy untracks it ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            assert_equal 1 [r copy h c]
+            hfe_index_ok r
+            assert_equal 2 [get_keys_with_volatile_items r]
+            r del c
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index: active expiry of all fields removes the hash ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 300 FIELDS 3 f1 v1 f2 v2 f3 v3
+            wait_for_condition 100 100 {
+                [r exists h] == 0
+            } else {
+                fail "Expired hash was not reclaimed"
+            }
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+        }
+
+        test "HFE index: FLUSHALL keeps the index valid ($enc)" {
+            hfe_index_setup_enc r $enc
+            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            r flushall
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+        }
+    }
+    r config set hash-max-listpack-entries 128
+}
+
+start_server {tags {"hashexpire external:skip"}} {
+    start_server {tags {needs:repl external:skip}} {
+        set primary [srv -1 client]
+        set primary_host [srv -1 host]
+        set primary_port [srv -1 port]
+        set replica [srv 0 client]
+
+        test {HFE index: replica sync keeps the index valid and REPLICAOF NO ONE keeps it valid} {
+            $primary flushall
+            $primary hsetex h1 PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            $primary hsetex h2 PX 60000 FIELDS 1 f v
+            $primary hset h3 a 1
+            $replica replicaof $primary_host $primary_port
+            wait_for_condition 50 100 {
+                [string match {*master_link_status:up*} [$replica info replication]]
+            } else {
+                fail "Replica did not link to the primary"
+            }
+            wait_for_ofs_sync $primary $replica
+            hfe_index_ok $replica
+            $replica replicaof no one
+            hfe_index_ok $replica
+            hfe_index_ok $primary
+        }
+    }
+}
+
+start_server {tags {"hashexpire external:skip"}} {
+    start_server {tags {needs:repl external:skip}} {
+        set primary [srv -1 client]
+        set primary_host [srv -1 host]
+        set primary_port [srv -1 port]
+        set replica [srv 0 client]
+
+        test {HFE index: diskless full sync with writes during the transfer keeps the replica index valid} {
+            $primary config set repl-diskless-sync yes
+            $primary config set repl-diskless-sync-delay 0
+            $primary flushall
+            for {set i 0} {$i < 300} {incr i} {
+                $primary hsetex "h$i" PX 60000 FIELDS 1 f v
+            }
+            # A key save delay keeps the child streaming while the writes below run.
+            $primary config set rdb-key-save-delay 2000
+            $replica replicaof $primary_host $primary_port
+            # Wait until the primary forks the diskless child, so the writes below
+            # land while the child streams the snapshot.
+            wait_for_condition 500 10 {
+                [s -1 rdb_bgsave_in_progress] == 1
+            } else {
+                fail "Primary did not start the diskless transfer"
+            }
+            for {set i 0} {$i < 50} {incr i} {
+                $primary hsetex "w$i" PX 60000 FIELDS 1 f v
+                $primary hdel "h$i" f
+            }
+            # The writes must have run during the transfer, not after it.
+            assert_equal 1 [s -1 rdb_bgsave_in_progress]
+            wait_for_condition 500 100 {
+                [string match {*master_link_status:up*} [$replica info replication]]
+            } else {
+                fail "Replica did not finish the diskless sync"
+            }
+            $primary config set rdb-key-save-delay 0
+            wait_for_ofs_sync $primary $replica
+            hfe_index_ok $replica
+            hfe_index_ok $primary
+            # 250 h hashes (h50..h299) and 50 w hashes remain volatile; h0..h49 are gone.
+            assert_equal 300 [get_keys_with_volatile_items $replica]
+        }
+    }
+}
