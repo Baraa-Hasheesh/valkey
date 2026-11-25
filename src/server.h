@@ -980,6 +980,7 @@ typedef struct serverDb {
     kvstore *keys;                        /* The keyspace for this DB */
     kvstore *expires;                     /* Timeout of keys with a timeout set */
     kvstore *keys_with_volatile_items;    /* Keys with volatile items */
+    vset volatile_items_by_expiry;        /* The same hashes, ordered by their cached tracked expiry. One per DB, not per slot */
     dict *blocking_keys;                  /* Keys with clients waiting for data (BLPOP)*/
     dict *blocking_keys_unblock_on_nokey; /* Keys with clients waiting for
                                            * data, and should be unblocked if key is deleted (XREADEDGROUP).
@@ -3857,8 +3858,17 @@ void hashTypeTrackEntry(robj *o, entry *entry);                              /* 
 long long hashTypeVolatileHeaderCount(const unsigned char *header);          /* count unpacked from a listpack header's payload */
 long long hashTypeGetTrackedExpiry(robj *o);                                 /* cached tracked expiry in ms, or EXPIRY_NONE */
 void hashTypeSetTrackedExpiry(robj *o, long long expiry);                    /* EXPIRY_NONE clears. Listpack rounds down to seconds and clamps */
-long long hashTypeEstimatedEarliestExpiry(robj *o);                          /* earliest field expiry in ms, or EXPIRY_NONE with no volatile fields */
-void hashTypeUpdateVolatileCount(robj *o, long delta);                       /* exported only for rdbLoadObject's HASH_2-to-listpack path */
+/* The ordered index db->volatile_items_by_expiry holds tagged entries: a vset treats an entry with bit 0
+ * clear as a bucket pointer, and an aligned robj has it clear. Always go through these two helpers. */
+static inline void *hashTypeIndexTag(robj *o) {
+    return (void *)((uintptr_t)o | 1);
+}
+static inline robj *hashTypeIndexUntag(const void *entry) {
+    return (robj *)((uintptr_t)entry & ~(uintptr_t)1);
+}
+long long hashTypeIndexGetExpiry(const void *entry);   /* vsetGetExpiryFunc over hashTypeGetTrackedExpiry */
+long long hashTypeEstimatedEarliestExpiry(robj *o);    /* earliest field expiry in ms, or EXPIRY_NONE with no volatile fields */
+void hashTypeUpdateVolatileCount(robj *o, long delta); /* exported only for rdbLoadObject's HASH_2-to-listpack path */
 size_t hashTypeScanDefrag(robj *ob, size_t cursor, void *(*defragAlloc)(void *));
 size_t hashTypeDeleteExpiredFields(robj *o, mstime_t now, unsigned long max_fields, robj **out_fields);
 

@@ -672,12 +672,14 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
             bool replaced = hashtableReplaceReallocatedEntry(expires_ht, ob, newob);
             serverAssert(replaced);
         }
-        if (newob->type == OBJ_HASH && hashTypeHasVolatileFields(newob)) {
-            /* Check if this is a hash object containing volatile fields.
-             * and update keys_with_volatile_items after defrag. */
+        if (newob->type == OBJ_HASH && hashTypeGetTrackedExpiry(newob) != EXPIRY_NONE) {
+            /* The hash is indexed (cache set). Update keys_with_volatile_items and the ordered
+             * index after defrag. The old pointer is only compared, never read. */
             hashtable *keys_with_volatile_items_ht = kvstoreGetHashtable(db->keys_with_volatile_items, slot);
             bool replaced = hashtableReplaceReallocatedEntry(keys_with_volatile_items_ht, ob, newob);
             serverAssert(replaced);
+            long long t = hashTypeGetTrackedExpiry(newob);
+            vsetUpdateEntry(&db->volatile_items_by_expiry, hashTypeIndexGetExpiry, hashTypeIndexTag(ob), hashTypeIndexTag(newob), t, t);
         }
         ob = newob;
     }

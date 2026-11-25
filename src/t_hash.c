@@ -184,6 +184,11 @@ long long hashTypeGetTrackedExpiry(robj *o) {
     serverPanic("Unknown hash encoding");
 }
 
+/* vsetGetExpiryFunc for db->volatile_items_by_expiry: the entry is the hash robj. */
+long long hashTypeIndexGetExpiry(const void *entry) {
+    return hashTypeGetTrackedExpiry(hashTypeIndexUntag(entry));
+}
+
 /* Set the cached tracked expiry. EXPIRY_NONE clears it. A listpack rounds down
  * to whole seconds and clamps to the largest storable value, which only lowers
  * the value. Clearing the cache of a listpack with count 0 removes the header,
@@ -1362,7 +1367,7 @@ void hincrbyCommand(client *c) {
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
     bool expired_overwritten = false;
     hashTypeSet(o, objectGetVal(c->argv[2]), new, expiry, HASH_SET_TAKE_VALUE, &expired_overwritten);
-    if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
+    if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
     signalModifiedKey(c, c->db, c->argv[1]);
@@ -1446,7 +1451,7 @@ void hincrbyfloatCommand(client *c) {
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
     bool expired_overwritten = false;
     hashTypeSet(o, objectGetVal(c->argv[2]), new, expiry, HASH_SET_TAKE_VALUE, &expired_overwritten);
-    if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
+    if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
     signalModifiedKey(c, c->db, c->argv[1]);
@@ -1626,7 +1631,7 @@ void hdelCommand(client *c) {
     }
     if (!keyremoved && o->encoding == OBJ_ENCODING_HASHTABLE) hashtableResumeAutoShrink(objectGetVal(o));
     if (deleted) {
-        if (!keyremoved && hash_volatile_items != hashTypeHasVolatileFields(o)) {
+        if (!keyremoved && (hash_volatile_items || hashTypeHasVolatileFields(o))) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, o);
         }
         if (skipped) {
@@ -1703,7 +1708,7 @@ void hgetdelCommand(client *c) {
     if (!keyremoved && o && o->encoding == OBJ_ENCODING_HASHTABLE) hashtableResumeAutoShrink(objectGetVal(o));
 
     if (deleted) {
-        if (!keyremoved && hash_volatile_items != hashTypeHasVolatileFields(o)) {
+        if (!keyremoved && (hash_volatile_items || hashTypeHasVolatileFields(o))) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, o);
         }
         if (skipped) {
@@ -1766,7 +1771,7 @@ void hsetnxCommand(client *c) {
         hashTypeTryConversion(o, c->argv, 2, 3);
         bool has_volatile_fields = hashTypeHasVolatileFields(o), expired_overwritten = false;
         hashTypeSet(o, objectGetVal(c->argv[2]), objectGetVal(c->argv[3]), EXPIRY_NONE, HASH_SET_COPY, &expired_overwritten);
-        if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
+        if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, o);
         }
         signalModifiedKey(c, c->db, c->argv[1]);
@@ -1806,7 +1811,7 @@ void hsetCommand(client *c) {
          * we just need to remember that we had such items to report the keyspace notification and update the stats */
         if (expired) expired_overwritten++;
     }
-    if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
+    if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
     }
     signalModifiedKey(c, c->db, c->argv[1]);
@@ -2044,7 +2049,7 @@ void hsetexCommand(client *c) {
     }
 
     if (changes) {
-        if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
+        if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, o);
         }
 
@@ -2268,7 +2273,7 @@ void hgetexCommand(client *c) {
         server.dirty += changes;
         signalModifiedKey(c, c->db, c->argv[1]);
 
-        if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
+        if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, o);
         }
 
@@ -2569,7 +2574,7 @@ void hexpireGenericCommand(client *c, mstime_t basetime, int unit) {
     }
 
     if (expired || updated) {
-        if (has_volatile_fields != hashTypeHasVolatileFields(obj)) {
+        if (has_volatile_fields || hashTypeHasVolatileFields(obj)) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, obj);
         }
         if (expired) {
@@ -2694,7 +2699,7 @@ void hpersistCommand(client *c) {
         addReplyLongLong(c, result);
     }
     if (changes) {
-        if (has_volatile_fields != hashTypeHasVolatileFields(hash)) {
+        if (has_volatile_fields || hashTypeHasVolatileFields(hash)) {
             dbUpdateObjectWithVolatileItemsTracking(c->db, hash);
         }
         if (skipped) {

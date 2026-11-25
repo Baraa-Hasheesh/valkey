@@ -5699,3 +5699,114 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
         }
     }
 }
+
+start_server {tags {"hashexpire"}} {
+    test {Volatile index keep-working: HPERSIST of last volatile field clears the volatile key} {
+        r flushall
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_equal {1} [r hpersist h FIELDS 1 f1]
+        assert_equal 0 [get_keys_with_volatile_items r]
+        assert_equal {-1} [r httl h FIELDS 1 f1]
+        assert_equal v1 [r hget h f1]
+    }
+
+    test {Volatile index keep-working: HDEL of a non-last volatile field keeps the volatile key} {
+        r flushall
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 2 f1 f2
+        assert_equal 1 [r hdel h f1]
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_range [lindex [r httl h FIELDS 1 f2] 0] 1 100
+        assert_equal 1 [r hdel h f2]
+        assert_equal 0 [r exists h]
+        assert_equal 0 [get_keys_with_volatile_items r]
+    }
+
+    test {Volatile index keep-working: RENAME keeps the field TTL and the volatile key} {
+        r flushall
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        r rename h h2
+        assert_equal 0 [r exists h]
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_range [lindex [r httl h2 FIELDS 1 f1] 0] 1 100
+        assert_equal -1 [lindex [r httl h2 FIELDS 1 f2] 0]
+    }
+
+    test {Volatile index keep-working: DEBUG RELOAD keeps the field TTL and the volatile key} {
+        r flushall
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        r debug reload
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_range [lindex [r httl h FIELDS 1 f1] 0] 1 100
+        assert_equal -1 [lindex [r httl h FIELDS 1 f2] 0]
+        assert_equal 2 [r hlen h]
+    }
+
+    test {Volatile index keep-working: DUMP and RESTORE of a hash whose volatile field was persisted} {
+        r flushall
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        assert_equal {1} [r hpersist h FIELDS 1 f1]
+        set d [r dump h]
+        r flushall
+        r restore h 0 $d
+        assert_equal 0 [get_keys_with_volatile_items r]
+        assert_equal 2 [r hlen h]
+        r debug reload
+        assert_equal 2 [r hlen h]
+        assert_equal 0 [get_keys_with_volatile_items r]
+    }
+
+    test {Volatile index keep-working: DUMP and RESTORE of a hash with a field TTL keeps the TTL} {
+        r flushall
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        set d [r dump h]
+        r flushall
+        r restore h 0 $d
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_range [lindex [r httl h FIELDS 1 f1] 0] 1 100
+    }
+
+    test {Volatile index keep-working: HEXPIRE moving a field TTL earlier and later} {
+        r flushall
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        r hexpire h 10 FIELDS 1 f1
+        assert_range [lindex [r httl h FIELDS 1 f1] 0] 1 10
+        assert_equal 1 [get_keys_with_volatile_items r]
+        r hexpire h 200 FIELDS 1 f1
+        assert_range [lindex [r httl h FIELDS 1 f1] 0] 101 200
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+
+    test {Volatile index keep-working: SWAPDB moves volatile hashes with their TTLs} {
+        r flushall
+        r select 0
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        r swapdb 0 1
+        assert_equal 0 [r exists h]
+        r select 1
+        assert_range [lindex [r httl h FIELDS 1 f1] 0] 1 100
+        r swapdb 0 1
+        r select 0
+        assert_range [lindex [r httl h FIELDS 1 f1] 0] 1 100
+    }
+
+    test {Volatile index keep-working: FLUSHALL ASYNC empties the volatile keys and later adds work} {
+        r flushall
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        r flushall async
+        assert_equal 0 [r dbsize]
+        assert_equal 0 [get_keys_with_volatile_items r]
+        r hset h f1 v1 f2 v2
+        r hexpire h 100 FIELDS 1 f1
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+}
