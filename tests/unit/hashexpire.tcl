@@ -5904,18 +5904,29 @@ start_server {tags {"hashexpire"}} {
             assert_volatile_index_ok r
             assert_range [lindex [r httl h3 FIELDS 1 f1] 0] 1 1000
 
-            r move h3 9
+            # The test client runs in DB 9, so MOVE goes to DB 10.
+            r move h3 10
             assert_volatile_index_ok r
-            r select 9
+            assert_equal 0 [r exists h3]
+            r select 10
             assert_range [lindex [r httl h3 FIELDS 1 f1] 0] 1 1000
             r flushdb async
-            r select 0
+            r select 9
             assert_volatile_index_ok r
 
-            r swapdb 0 1
+            # SWAPDB must move a volatile hash in both directions. Put one in DB 10.
+            r select 10
+            r hsetex s EX 1000 FIELDS 1 f v
+            r select 9
+            r swapdb 9 10
             assert_volatile_index_ok r
-            r swapdb 0 1
+            assert_equal 1 [r exists s]
+            assert_range [lindex [r httl s FIELDS 1 f] 0] 1 1000
+            r swapdb 9 10
             assert_volatile_index_ok r
+            assert_equal 0 [r exists s]
+            assert_range [lindex [r httl h2 FIELDS 1 f1] 0] 1 1000
+            assert_range [lindex [r httl p FIELDS 1 x] 0] 1 800
 
             r debug reload
             assert_volatile_index_ok r
@@ -5939,11 +5950,13 @@ start_server {tags {"hashexpire"}} {
             r hsetex a EX 1000 FIELDS 1 f1 v1
             r hsetex b PX 900000 FIELDS 2 f1 v1 f2 v2
             r hset c f1 v1
-            set before [list [r httl a FIELDS 1 f1] [r httl b FIELDS 2 f1 f2] [r httl c FIELDS 1 f1]]
+            # Compare absolute expiry times: HTTL is seconds remaining and can
+            # change across a second boundary during the reload.
+            set before [list [r hpexpiretime a FIELDS 1 f1] [r hpexpiretime b FIELDS 2 f1 f2] [r hpexpiretime c FIELDS 1 f1]]
             set keys_before [get_keys_with_volatile_items r]
             r debug reload
             assert_volatile_index_ok r
-            assert_equal $before [list [r httl a FIELDS 1 f1] [r httl b FIELDS 2 f1 f2] [r httl c FIELDS 1 f1]]
+            assert_equal $before [list [r hpexpiretime a FIELDS 1 f1] [r hpexpiretime b FIELDS 2 f1 f2] [r hpexpiretime c FIELDS 1 f1]]
             assert_equal $keys_before [get_keys_with_volatile_items r]
         }
     }
