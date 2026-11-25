@@ -33,16 +33,22 @@ start_server {tags {"hashexpire external:skip slow"}} {
             $rd read
         }
         $rd close
+        set written [clock milliseconds]
+        set cpu_before [s expire_cycle_cpu_milliseconds]
+        set cap_before [s expired_time_cap_reached_count]
+        set fields_before [s expired_fields]
 
         assert_equal [expr {$far + $due}] [r dbsize]
         # HLEN drops only when the expired field is really reclaimed. HEXISTS is lazy.
         wait_for_condition 50 100 {
             [r hlen due:[expr {$due - 1}]] == 1
         } else {
+            puts "FIELDS scale diag (failed): write=[expr {$written - $start}] ms reclaim=[expr {[clock milliseconds] - $written}] ms cycle_cpu=[expr {[s expire_cycle_cpu_milliseconds] - $cpu_before}] ms cap_hits=[expr {[s expired_time_cap_reached_count] - $cap_before}] expired_fields=[expr {[s expired_fields] - $fields_before}] hlen_due999=[r hlen due:999]"
             fail "Last due hash was not reclaimed within 5 s"
         }
         set elapsed [expr {[clock milliseconds] - $start}]
         puts "FIELDS scale: last due field reclaimed after ${elapsed} ms"
+        puts "FIELDS scale diag: write=[expr {$written - $start}] ms reclaim=[expr {[clock milliseconds] - $written}] ms cycle_cpu=[expr {[s expire_cycle_cpu_milliseconds] - $cpu_before}] ms cap_hits=[expr {[s expired_time_cap_reached_count] - $cap_before}] expired_fields=[expr {[s expired_fields] - $fields_before}]"
 
         for {set i 0} {$i < $due} {incr i} {
             assert_equal 1 [r hlen due:$i]
