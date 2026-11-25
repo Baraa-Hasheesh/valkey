@@ -516,6 +516,9 @@ void debugCommand(client *c) {
             "    Enables or disables checksum checks for RDB files and RESTORE's payload.",
             "SLEEP <seconds>",
             "    Stop the server for <seconds>. Decimals allowed.",
+            "VOLATILE-INDEX-CHECK",
+            "    Check the per-DB index of hashes with volatile fields. Replies +OK when it is",
+            "    consistent, otherwise an error naming the first offending key and the check.",
             "STRINGMATCH-TEST",
             "    Run a fuzz tester against the stringmatchlen() function.",
             "STRUCTSIZE",
@@ -959,6 +962,16 @@ void debugCommand(client *c) {
         tv.tv_sec = utime / 1000000;
         tv.tv_nsec = (utime % 1000000) * 1000;
         nanosleep(&tv, NULL);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "volatile-index-check") && c->argc == 2) {
+        serverDb *db;
+        forEachCreatedDb(db) {
+            sds err = dbCheckVolatileIndex(db);
+            if (err) {
+                addReplyErrorSds(c, err);
+                return;
+            }
+        }
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "set-active-expire") && c->argc == 3) {
         server.active_expire_enabled = atoi(objectGetVal(c->argv[2]));

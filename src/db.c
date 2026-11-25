@@ -579,6 +579,101 @@ void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o) {
     }
 }
 
+/* Returns the error for a failed volatile index check, naming the key. */
+static sds volatileIndexCheckError(serverDb *db, robj *o, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    sds detail = sdscatvprintf(sdsempty(), fmt, ap);
+    va_end(ap);
+    sds key = sdscatrepr(sdsempty(), objectGetKey(o), sdslen(objectGetKey(o)));
+    sds err = sdscatprintf(sdsempty(), "db %d key %s: %s", db->id, key, detail);
+    sdsfree(key);
+    sdsfree(detail);
+    return err;
+}
+
+/* Returns true when o is a member of db->keys_with_volatile_items. */
+static bool volatileIndexHasMember(serverDb *db, robj *o) {
+    void *found = NULL;
+    int dict_index = getKVStoreIndexForKey(objectGetKey(o));
+    return kvstoreHashtableFind(db->keys_with_volatile_items, dict_index, objectGetKey(o), &found) && found == o;
+}
+
+/* Read-only check of the volatile index of one DB, used by DEBUG VOLATILE-INDEX-CHECK.
+ * Returns NULL when the index is consistent. Otherwise returns an sds error naming
+ * the first offending key and the failed check. The checks are:
+ * (a) every index entry is a keyspace member of the same object, and every member
+ *     of keys_with_volatile_items is a keyspace hash with its cache set; the two sizes match.
+ * (b) every indexed hash has a tracked expiry, a whole-second value for a listpack.
+ * (c) the tracked expiry of every indexed hash is not later than its estimate.
+ * (d) every hash with volatile fields is indexed.
+ * (e) an unindexed listpack hash has no leading metadata header. */
+sds dbCheckVolatileIndex(serverDb *db) {
+    vsetIterator it;
+    void *entry;
+    sds err = NULL;
+    size_t indexed = 0;
+
+    vsetInitIterator(&db->volatile_items_by_expiry, &it);
+    while (!err && vsetNext(&it, &entry)) {
+        robj *o = hashTypeIndexUntag(entry);
+        indexed++;
+        void *found = NULL;
+        int dict_index = getKVStoreIndexForKey(objectGetKey(o));
+        if (!kvstoreHashtableFind(db->keys, dict_index, objectGetKey(o), &found) || found != o) {
+            err = volatileIndexCheckError(db, o, "(a) index entry is not the keyspace object of its key");
+            break;
+        }
+        long long tracked = hashTypeGetTrackedExpiry(o);
+        long long estimate = hashTypeEstimatedEarliestExpiry(o);
+        if (tracked == EXPIRY_NONE) {
+            err = volatileIndexCheckError(db, o, "(b) indexed hash has no tracked expiry");
+        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK && tracked % 1000 != 0) {
+            err = volatileIndexCheckError(db, o, "(b) tracked expiry %lld is not whole seconds", tracked);
+        } else if (tracked > estimate) {
+            err = volatileIndexCheckError(db, o, "(c) tracked expiry %lld is later than estimate %lld", tracked, estimate);
+        }
+    }
+    vsetResetIterator(&it);
+    if (err) return err;
+
+    if (indexed != vsetSize(&db->volatile_items_by_expiry) || indexed != kvstoreSize(db->keys_with_volatile_items)) {
+        return sdscatprintf(sdsempty(), "db %d: (a) index holds %zu entries, volatile set holds %llu, vset size %zu",
+                            db->id, indexed, (unsigned long long)kvstoreSize(db->keys_with_volatile_items),
+                            vsetSize(&db->volatile_items_by_expiry));
+    }
+
+    kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys_with_volatile_items, HASHTABLE_ITER_SAFE);
+    void *next;
+    while (!err && kvstoreIteratorNext(kvs_it, &next)) {
+        robj *o = next;
+        void *found = NULL;
+        int dict_index = getKVStoreIndexForKey(objectGetKey(o));
+        if (hashTypeGetTrackedExpiry(o) == EXPIRY_NONE) {
+            err = volatileIndexCheckError(db, o, "(a) member of the index has no tracked expiry");
+        } else if (!kvstoreHashtableFind(db->keys, dict_index, objectGetKey(o), &found) || found != o) {
+            err = volatileIndexCheckError(db, o, "(a) member of the index is not the keyspace object of its key");
+        }
+    }
+    kvstoreIteratorRelease(kvs_it);
+    if (err) return err;
+
+    kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
+    while (!err && kvstoreIteratorNext(kvs_it, &next)) {
+        robj *o = next;
+        if (objectGetType(o) != OBJ_HASH) continue;
+        bool is_member = volatileIndexHasMember(db, o);
+        if (is_member) continue;
+        if (hashTypeHasVolatileFields(o)) {
+            err = volatileIndexCheckError(db, o, "(d) hash with volatile fields is not indexed");
+        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK && lpIsMetadata(lpStart(objectGetVal(o)))) {
+            err = volatileIndexCheckError(db, o, "(e) unindexed listpack hash has a volatile header");
+        }
+    }
+    kvstoreIteratorRelease(kvs_it);
+    return err;
+}
+
 /* Delete a key, value, and associated expiration entry if any, from the DB */
 int dbSyncDelete(serverDb *db, robj *key) {
     return dbGenericDelete(db, key, 0, DB_FLAG_KEY_DELETED);
