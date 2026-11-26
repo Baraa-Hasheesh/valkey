@@ -162,9 +162,27 @@ void expireScanCallback(void *privdata, void *entry, int didx) {
     data->sampled++;
 }
 
+/* Hashes popped from the index in one vsetRemoveExpired() call. Popping a batch avoids restarting the walk of a
+ * HASHTABLE bucket for every hash, which is quadratic when many hashes share a 16 ms window. */
+#define ACTIVE_EXPIRE_FIELDS_BATCH 1024
+
+typedef struct fieldExpirePass {
+    serverDb *db;
+    robj *popped[ACTIVE_EXPIRE_FIELDS_BATCH]; /* Valid only until the first post job can run. */
+    sds names[ACTIVE_EXPIRE_FIELDS_BATCH];    /* Names of the popped hashes still to visit (NULL: handled). */
+    size_t batch_count;
+    sds current; /* Name of the hash being reclaimed. */
+    sds *held;
+    size_t held_count, held_cap;
+} fieldExpirePass;
+
+/* The running FIELDS pass, so that SWAPDB can re-index the hashes the pass holds out of the index. */
+static fieldExpirePass *active_field_pass = NULL;
+
 /* vsetRemoveExpired() callback of the FIELDS job: only records the popped hash. It must not touch the index. */
 static int fieldExpirePopCallback(void *entry, void *ctx) {
-    *(robj **)ctx = dbIndexUntag(entry);
+    fieldExpirePass *pass = ctx;
+    pass->popped[pass->batch_count++] = dbIndexUntag(entry);
     return 1;
 }
 
@@ -178,83 +196,163 @@ static bool fieldExpireIndexFrontIsDue(serverDb *db, mstime_t now) {
     return vsetEarliestPossibleExpiry(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry) <= now;
 }
 
-/* Re-inserts the hashes held out of the index during a pass (see activeExpireFieldsDb) and frees the names. A
- * hash is re-inserted only if it still exists, has volatile fields, and nobody re-added it meanwhile. */
-static void fieldExpireReinsertHeld(serverDb *db, sds *held, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        robj *found = dbFind(db, held[i]);
-        if (found && objectGetType(found) == OBJ_HASH && hashTypeHasVolatileFields(found) &&
-            hashTypeGetTrackedExpiry(found) == VOLATILE_TRACKED_NOT_INDEXED) {
-            dbIndexTrack(db, found);
-        }
-        sdsfree(held[i]);
+/* Re-inserts a hash the pass held out of the index, if it still exists in 'db', has volatile fields, and nobody
+ * re-added it meanwhile. Does not free the name. */
+static void fieldExpireReinsertName(serverDb *db, sds name) {
+    robj *found = dbFind(db, name);
+    if (found && objectGetType(found) == OBJ_HASH && hashTypeHasVolatileFields(found) &&
+        hashTypeGetTrackedExpiry(found) == VOLATILE_TRACKED_NOT_INDEXED) {
+        dbIndexTrack(db, found);
     }
-    zfree(held);
 }
 
-/* Pops due hashes from the DB's index one at a time and reclaims their expired fields (at most 80 per visit).
+/* Re-inserts the held hashes and the popped but not yet visited ones, frees the names, and empties both lists. */
+static void fieldExpireReinsertHeld(fieldExpirePass *pass, size_t batch_from) {
+    for (size_t i = batch_from; i < pass->batch_count; i++) {
+        if (!pass->names[i]) continue;
+        fieldExpireReinsertName(pass->db, pass->names[i]);
+        sdsfree(pass->names[i]);
+        pass->names[i] = NULL;
+    }
+    for (size_t i = 0; i < pass->held_count; i++) {
+        if (!pass->held[i]) continue;
+        fieldExpireReinsertName(pass->db, pass->held[i]);
+        sdsfree(pass->held[i]);
+    }
+    pass->held_count = 0;
+}
+
+/* SWAPDB moved the contents of db1 and db2. The hashes the running pass holds out of the index now live in the other
+ * serverDb, and nothing else would index them again, so re-insert them there. */
+void activeExpireFieldsOnSwapDb(serverDb *db1, serverDb *db2) {
+    fieldExpirePass *pass = active_field_pass;
+    if (!pass || (pass->db != db1 && pass->db != db2)) return;
+    serverDb *to = pass->db == db1 ? db2 : db1;
+    sds *lists[2] = {pass->held, pass->names};
+    size_t counts[2] = {pass->held_count, pass->batch_count};
+    for (int l = 0; l < 2; l++) {
+        for (size_t i = 0; i < counts[l]; i++) {
+            if (!lists[l][i]) continue;
+            fieldExpireReinsertName(to, lists[l][i]);
+            sdsfree(lists[l][i]);
+            lists[l][i] = NULL;
+        }
+    }
+    pass->held_count = 0;
+    if (pass->current) {
+        fieldExpireReinsertName(to, pass->current);
+        sdsfree(pass->current);
+        pass->current = NULL;
+    }
+}
+
+/* Pops due hashes from the DB's index in batches and reclaims their expired fields (at most 80 per visit).
  * A popped hash is not in the index while it is reclaimed, so a post job that runs during the reclaim cannot find
  * a stale index entry. Afterwards the key is looked up by name and re-inserted if it still has volatile fields.
  * Hashes in use by a bgiteration or in an importing slot are re-queued at now + ACTIVE_EXPIRE_REQUEUE_MS.
  * A hash that is still due after the reclaim (it hit the 80-field cap, or its index estimate was early) is kept out
- * of the index until the pass ends, so it neither spins the loop nor gets a second visit before the other due hashes
- * in this DB. The held names are re-inserted in fieldExpireReinsertHeld() when the loop exits.
+ * of the index until no other hash is due, so it neither spins the loop nor gets a second visit before the other
+ * due hashes in this DB. Then the held hashes are re-inserted and the loop runs another round, as long as the
+ * previous round reclaimed something and the time limit is not hit, so a lone big hash drains within the budget.
+ * A write to a popped or held hash (for example from a post job) re-indexes it through dbIndexTrack, so it can be
+ * popped again in the same round; the time limit bounds that.
+ * The time limit is checked after each visit, so a pass can overrun it by the pops, name copies and index writes of
+ * one batch (up to ACTIVE_EXPIRE_FIELDS_BATCH hashes), plus re-inserting the unvisited names when it stops. This is
+ * linear in the batch size and a fixed upper bound.
  * Returns true when the time limit was hit. 'visited' and 'reclaimed' count hashes. */
 bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, long *visited, long *reclaimed) {
-    sds *held = NULL;
-    size_t held_count = 0, held_cap = 0;
+    if (!fieldExpireIndexFrontIsDue(db, server.mstime)) return false;
+    fieldExpirePass *pass = zcalloc(sizeof(*pass));
+    pass->db = db;
+    active_field_pass = pass;
     bool timelimit = false;
+    long round_reclaimed = 0;
 
-    while (true) {
+    while (!timelimit) {
         mstime_t now = server.mstime;
-        if (!fieldExpireIndexFrontIsDue(db, now)) break;
+        if (!fieldExpireIndexFrontIsDue(db, now)) {
+            if (!pass->held_count || !round_reclaimed) break;
+            /* Next round: the held hashes get another turn, after every other due hash had one. */
+            fieldExpireReinsertHeld(pass, pass->batch_count);
+            round_reclaimed = 0;
+            continue;
+        }
 
-        robj *o = NULL;
-        if (vsetRemoveExpired(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry, fieldExpirePopCallback, now, 1,
-                              &o) == 0 ||
-            o == NULL) {
+        pass->batch_count = 0;
+        if (vsetRemoveExpired(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry, fieldExpirePopCallback, now,
+                              ACTIVE_EXPIRE_FIELDS_BATCH, pass) == 0 ||
+            pass->batch_count == 0) {
             break; /* The front estimate was due, but no hash is. */
         }
-        (*visited)++;
-        server.stat_hfe_fields_visited++;
-        int didx = getKVStoreIndexForKey(objectGetKey(o));
-
-        /* Tests first, so a re-queued hash gets a single cache write. */
-        if (bgIteration_isEntryInuse(o) || kvstoreIsImporting(db->keys_with_volatile_items, didx)) {
-            server.stat_hfe_fields_requeued++;
-            dbIndexTrackAt(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
-        } else {
-            sds name = sdsdup(objectGetKey(o));
-            dbIndexTrackAt(db, o, VOLATILE_TRACKED_NOT_INDEXED);
-            size_t expired = dbReclaimExpiredFields(o, db, now, 80, didx);
-            if (expired) (*reclaimed)++;
-
-            /* The reclaim may have deleted the key, or a post job replaced or re-added it. */
-            robj *found = dbFind(db, name);
-            if (!found || objectGetType(found) != OBJ_HASH || !hashTypeHasVolatileFields(found) ||
-                hashTypeGetTrackedExpiry(found) != VOLATILE_TRACKED_NOT_INDEXED) {
-                sdsfree(name);
-            } else if (expired && hashTypeGetEarliestExpiry(found) > now) {
-                /* Reclaimed, and no field is due any more: back in the index at its real expiry. */
-                dbIndexTrack(db, found);
-                sdsfree(name);
+        /* Take the names and mark the hashes as not indexed before any post job can run and free them. */
+        for (size_t i = 0; i < pass->batch_count; i++) {
+            robj *o = pass->popped[i];
+            pass->names[i] = sdsdup(objectGetKey(o));
+            if (bgIteration_isEntryInuse(o) ||
+                kvstoreIsImporting(db->keys_with_volatile_items, getKVStoreIndexForKey(objectGetKey(o)))) {
+                /* Tests first, so a re-queued hash gets a single cache write. */
+                server.stat_hfe_fields_requeued++;
+                dbIndexTrackAt(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
+                sdsfree(pass->names[i]);
+                pass->names[i] = NULL;
             } else {
-                /* Still due after the 80-field cap, or nothing was due (the index estimate was early). Hold it out of
-                 * the index until the pass ends, so the other due hashes in this DB get a turn first. */
-                if (held_count == held_cap) {
-                    held_cap = held_cap ? held_cap * 2 : 8;
-                    held = zrealloc(held, held_cap * sizeof(sds));
-                }
-                held[held_count++] = name;
+                dbIndexTrackAt(db, o, VOLATILE_TRACKED_NOT_INDEXED);
             }
         }
 
-        if (elapsedUs(start) > (uint64_t)timelimit_us) {
-            timelimit = true;
-            break;
+        for (size_t i = 0; i < pass->batch_count; i++) {
+            (*visited)++;
+            server.stat_hfe_fields_visited++;
+            sds name = pass->names[i];
+            if (name) {
+                pass->names[i] = NULL;
+                pass->current = name;
+                robj *o = dbFind(db, name);
+                /* A post job of an earlier hash in this batch may have deleted or replaced it. */
+                if (o && objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields(o) &&
+                    hashTypeGetTrackedExpiry(o) == VOLATILE_TRACKED_NOT_INDEXED) {
+                    int didx = getKVStoreIndexForKey(name);
+                    size_t expired = dbReclaimExpiredFields(o, db, now, 80, didx);
+                    if (expired) {
+                        (*reclaimed)++;
+                        round_reclaimed++;
+                    }
+
+                    /* The reclaim may have deleted the key, a post job replaced or re-added it, or SWAPDB moved it
+                     * (then pass->current is NULL and the hash was re-indexed). */
+                    if (!pass->current) name = NULL; /* Freed by activeExpireFieldsOnSwapDb(). */
+                    robj *found = name ? dbFind(db, name) : NULL;
+                    if (!found || objectGetType(found) != OBJ_HASH || !hashTypeHasVolatileFields(found) ||
+                        hashTypeGetTrackedExpiry(found) != VOLATILE_TRACKED_NOT_INDEXED) {
+                        /* Nothing to re-insert. */
+                    } else if (expired && hashTypeGetEarliestExpiry(found) > now) {
+                        /* Reclaimed, and no field is due any more: back in the index at its real expiry. */
+                        dbIndexTrack(db, found);
+                    } else {
+                        /* Still due after the 80-field cap, or nothing was due (the index estimate was early). Hold
+                         * it out of the index until no other hash is due, so they get a turn first. */
+                        if (pass->held_count == pass->held_cap) {
+                            pass->held_cap = pass->held_cap ? pass->held_cap * 2 : 8;
+                            pass->held = zrealloc(pass->held, pass->held_cap * sizeof(sds));
+                        }
+                        pass->held[pass->held_count++] = name;
+                        name = NULL;
+                    }
+                }
+                if (pass->current) pass->current = NULL;
+                sdsfree(name);
+            }
+            if (elapsedUs(start) > (uint64_t)timelimit_us) {
+                timelimit = true;
+                fieldExpireReinsertHeld(pass, i + 1);
+                break;
+            }
         }
     }
-    fieldExpireReinsertHeld(db, held, held_count);
+    fieldExpireReinsertHeld(pass, pass->batch_count);
+    active_field_pass = NULL;
+    zfree(pass->held);
+    zfree(pass);
     return timelimit;
 }
 
