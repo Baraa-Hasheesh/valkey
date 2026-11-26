@@ -2024,6 +2024,9 @@ struct valkeyServer {
     long long stat_active_defrag_key_hits;                 /* number of keys with moved allocations */
     long long stat_active_defrag_key_misses;               /* number of keys scanned and not moved */
     long long stat_active_defrag_scanned;                  /* number of dictEntries scanned */
+    long long stat_hfe_fields_visited;                     /* hashes popped by the FIELDS active expire loop */
+    long long stat_hfe_fields_requeued;                    /* popped hashes requeued (in use or importing) */
+    long long stat_hfe_fields_fast_cycles;                 /* FIELDS fast cycles that passed the gate */
     long long stat_hfe_index_defrag_visits;                /* number of vsetScanDefrag calls on the HFE index */
     long long stat_total_active_defrag_time;               /* Total time memory fragmentation over the limit, unit us */
     monotime stat_last_active_defrag_time;                 /* Timestamp of current active defrag start */
@@ -3881,6 +3884,7 @@ bool hashTypeHasVolatileFields(robj *o);
 #define VOLATILE_TRACKED_NOT_INDEXED (-1)
 /* Delay before a hash with expired fields left over by a bounded pass is requeued. */
 #define ACTIVE_EXPIRE_REQUEUE_MS 1000
+bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, long *visited, long *reclaimed);
 long long hashTypeGetTrackedExpiry(robj *o);
 long long hashTypeGetEarliestExpiry(robj *o);
 void hashTypeSetTrackedExpiry(robj *o, long long expiry);
