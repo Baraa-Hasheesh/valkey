@@ -67,11 +67,12 @@ start_server {tags {"hashexpire external:skip slow"}} {
         # so the first cycle has the whole DB to do. The time cap must stop it
         # mid-DB (expired_time_cap_reached_count moves), and the rest are reclaimed
         # on later cycles. Uses the existing INFO counter, no new C code (C4 rejected).
+        # Under valgrind a smaller DB still hits the cap, and the wait is longer.
         r flushall
         r config set hash-max-listpack-entries 128
         r debug set-active-expire 0
         set rd [valkey_deferring_client]
-        set n 100000
+        set n [expr {$::valgrind ? 10000 : 100000}]
         set batch 1000
         for {set base 0} {$base < $n} {incr base $batch} {
             for {set i $base} {$i < $base + $batch} {incr i} {
@@ -91,13 +92,95 @@ start_server {tags {"hashexpire external:skip slow"}} {
         }
         set cap_before [s expired_time_cap_reached_count]
         r debug set-active-expire 1
-        wait_for_condition 300 100 {
+        wait_for_condition [expr {$::valgrind ? 1200 : 300}] 100 {
             [r dbsize] == 0
         } else {
             fail "Due hashes were not all reclaimed after the cap"
         }
         set cap_after [s expired_time_cap_reached_count]
         assert {$cap_after > $cap_before}
+        assert_equal OK [r debug hfe-index-check]
+    }
+}
+
+start_server {tags {"hashexpire external:skip slow"}} {
+    test {FIELDS budget: a lone hash with many due fields drains within the budget} {
+        # Scenario 4 (P2). One hash whose fields are all due at once, and nothing
+        # else to do. The budget is almost unused, so the pass must keep visiting
+        # the hash until it is empty, and not take only 80 fields per cycle. On the
+        # review's measure, 100000 fields took 31.4 s with the hash held per cycle,
+        # against 0.6 s on base. The bound is 5 s; under valgrind the DB is smaller.
+        r flushall
+        r config set hash-max-listpack-entries 128
+        r debug set-active-expire 0
+        set n [expr {$::valgrind ? 5000 : 50000}]
+        set batch 1000
+        for {set base 0} {$base < $n} {incr base $batch} {
+            set pairs {}
+            set names {}
+            for {set i $base} {$i < $base + $batch} {incr i} {
+                lappend pairs f$i v
+                lappend names f$i
+            }
+            r hset big {*}$pairs
+            # Due 100 ms from now, so the whole hash is due at one ms.
+            r hpexpire big 100 FIELDS $batch {*}$names
+        }
+        assert_equal $n [r hlen big]
+        set due_ms [expr {[clock milliseconds] + 100}]
+        wait_for_condition 50 50 {
+            [clock milliseconds] > $due_ms + 50
+        } else {
+            fail "Clock did not pass the field deadline"
+        }
+        r debug set-active-expire 1
+        wait_for_condition [expr {$::valgrind ? 600 : 50}] 100 {
+            [r exists big] == 0
+        } else {
+            fail "Lone hash with $n due fields was not drained within the budget, [r hlen big] fields left"
+        }
+        assert_equal OK [r debug hfe-index-check]
+    }
+}
+
+
+start_server {tags {"hashexpire external:skip slow"}} {
+    test {FIELDS reclaim: 100000 hashes due in one window are all reclaimed in bounded time} {
+        # Scenario 5 (P1). Every hash has one field due at the same ms, set with an
+        # absolute deadline, so they all sit in one index bucket. Reclaiming them must
+        # cost about the number of hashes, not its square. The review measured 46614 of
+        # 100000 reclaimed in 16 s on head, against all of them in 75 ms on base. The
+        # bound is 5 s; under valgrind the DB is smaller and the bound is longer.
+        r flushall
+        r config set hash-max-listpack-entries 128
+        r debug set-active-expire 0
+        set n [expr {$::valgrind ? 10000 : 100000}]
+        set rd [valkey_deferring_client]
+        set batch 1000
+        # The deadline is far enough ahead that every write is in before it passes.
+        set deadline [expr {[clock milliseconds] + 10000}]
+        for {set base 0} {$base < $n} {incr base $batch} {
+            for {set i $base} {$i < $base + $batch} {incr i} {
+                $rd hset h:$i f v
+                $rd hpexpireat h:$i $deadline FIELDS 1 f
+            }
+            for {set i $base} {$i < $base + $batch} {incr i} {
+                $rd read
+                $rd read
+            }
+        }
+        $rd close
+        wait_for_condition 300 50 {
+            [clock milliseconds] > $deadline + 50
+        } else {
+            fail "Clock did not pass the deadline"
+        }
+        r debug set-active-expire 1
+        wait_for_condition [expr {$::valgrind ? 1200 : 50}] 100 {
+            [r dbsize] == 0
+        } else {
+            fail "Due hashes in one window were not all reclaimed within the bound, [r dbsize] keys left"
+        }
         assert_equal OK [r debug hfe-index-check]
     }
 }
