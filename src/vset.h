@@ -85,6 +85,12 @@ typedef uint8_t vsetIterator[600];
 
 bool vsetAddEntry(vset *set, vsetGetExpiryFunc getExpiry, void *entry);
 bool vsetRemoveEntry(vset *set, vsetGetExpiryFunc getExpiry, void *entry);
+/* Same as vsetRemoveEntry(), but the bucket is located with the caller-supplied
+ * `expiry` instead of getExpiry(entry). `expiry` must be the value the entry was
+ * inserted under. getExpiry is still called for the other entries that move.
+ * The expiry is used only to locate the bucket when the set is in RAX mode; in
+ * that mode it must name an existing bucket, or the call asserts. */
+bool vsetRemoveEntryWithExpiry(vset *set, vsetGetExpiryFunc getExpiry, void *entry, long long expiry);
 bool vsetUpdateEntry(vset *set, vsetGetExpiryFunc getExpiry, void *old_entry, void *new_entry, long long old_expiry, long long new_expiry);
 bool vsetIsEmpty(vset *set);
 size_t vsetSize(vset *set);

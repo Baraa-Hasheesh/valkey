@@ -26,11 +26,15 @@ void lazyfreeFreeDatabase(void *args[]) {
     kvstore *da1 = args[0];
     kvstore *da2 = args[1];
     kvstore *da3 = args[2];
+    vset *index = args[3];
 
     size_t numkeys = kvstoreSize(da1);
     kvstoreRelease(da1);
     kvstoreRelease(da2);
     kvstoreRelease(da3);
+    /* Only the buckets are freed, the entries are the robjs freed with 'da1'. */
+    vsetRelease(index);
+    zfree(index);
     atomic_fetch_sub_explicit(&lazyfree_objects, numkeys, memory_order_relaxed);
     atomic_fetch_add_explicit(&lazyfreed_objects, numkeys, memory_order_relaxed);
 }
@@ -221,8 +225,12 @@ void emptyDbAsync(serverDb *db) {
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
+    /* Detach the old index and install an empty one at once. */
+    vset *oldindex = zmalloc(sizeof(vset));
+    *oldindex = db->volatile_items_by_expiry;
+    vsetInit(&db->volatile_items_by_expiry);
     atomic_fetch_add_explicit(&lazyfree_objects, kvstoreSize(oldkeys), memory_order_relaxed);
-    bioCreateLazyFreeJob(lazyfreeFreeDatabase, 3, oldkeys, oldexpires, oldkeyswithexpires);
+    bioCreateLazyFreeJob(lazyfreeFreeDatabase, 4, oldkeys, oldexpires, oldkeyswithexpires, oldindex);
 }
 
 /* Free the key tracking table.

@@ -992,3 +992,145 @@ TEST_F(VsetTest, TestVsetIsValid) {
     vsetRelease(&set);
     mockFreeEntry(e1);
 }
+
+/* Returns 0 for every entry. Used to prove that vsetRemoveEntryWithExpiry
+ * locates the entry with the explicit expiry, not with getExpiry(entry). */
+static long long mockGetZeroExpiry(const void *entry) {
+    (void)entry;
+    return 0;
+}
+
+TEST_F(VsetTest, TestVsetRemoveEntryWithExplicitExpiryAcrossBuckets) {
+    vset set;
+    vsetInit(&set);
+
+    const int total_entries = 300;
+    mock_entry **entries = (mock_entry **)zmalloc(sizeof(mock_entry *) * total_entries);
+    ASSERT_NE(entries, nullptr);
+
+    /* Spread the expiries so the set holds SINGLE, VECTOR and RAX buckets. */
+    for (int i = 0; i < total_entries; i++) {
+        char key_buf[32];
+        snprintf(key_buf, sizeof(key_buf), "explicit_%d", i);
+        long long expiry = (i < 100) ? 1000LL : (1000LL + (long long)i * 50000LL);
+        entries[i] = mockCreateEntry(key_buf, expiry);
+        ASSERT_TRUE(vsetAddEntry(&set, mockGetExpiry, entries[i]));
+    }
+    ASSERT_EQ(vsetSize(&set), (size_t)total_entries);
+
+    for (int i = 0; i < total_entries; i++) {
+        long long expiry = mockGetExpiry(entries[i]);
+        ASSERT_TRUE(vsetRemoveEntryWithExpiry(&set, mockGetExpiry, entries[i], expiry));
+        ASSERT_EQ(vsetSize(&set), (size_t)(total_entries - i - 1));
+        ASSERT_TRUE(vsetIsValid(&set));
+    }
+    ASSERT_TRUE(vsetIsEmpty(&set));
+
+    vsetRelease(&set);
+    for (int i = 0; i < total_entries; i++) {
+        mockFreeEntry(entries[i]);
+    }
+    zfree(entries);
+}
+
+/* Two far-apart expiry buckets of EXPLICIT_BUCKET_SIZE entries each. With two
+ * buckets the top-level set is RAX, so the expiry selects a bucket by lookup. */
+#define EXPLICIT_BUCKET_SIZE 128
+#define EXPLICIT_EARLY_EXPIRY 1000LL
+#define EXPLICIT_LATE_EXPIRY 100000000LL
+
+static void mockFillTwoRaxBuckets(vset *set, mock_entry **entries) {
+    for (int i = 0; i < EXPLICIT_BUCKET_SIZE; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "explicit_early_%d", i);
+        entries[i] = mockCreateEntry(buf, EXPLICIT_EARLY_EXPIRY);
+        ASSERT_TRUE(vsetAddEntry(set, mockGetExpiry, entries[i]));
+    }
+    for (int i = 0; i < EXPLICIT_BUCKET_SIZE; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "explicit_late_%d", i);
+        entries[EXPLICIT_BUCKET_SIZE + i] = mockCreateEntry(buf, EXPLICIT_LATE_EXPIRY);
+        ASSERT_TRUE(vsetAddEntry(set, mockGetExpiry, entries[EXPLICIT_BUCKET_SIZE + i]));
+    }
+}
+
+TEST_F(VsetTest, TestVsetRemoveEntryWithExplicitExpiryIgnoresGetExpiry) {
+    vset set;
+    vsetInit(&set);
+
+    mock_entry *entries[2 * EXPLICIT_BUCKET_SIZE];
+    mockFillTwoRaxBuckets(&set, entries);
+    ASSERT_EQ(vsetSize(&set), (size_t)(2 * EXPLICIT_BUCKET_SIZE));
+
+    /* entries[EXPLICIT_BUCKET_SIZE] sits in the late bucket. getExpiry reports 0,
+     * which names no bucket, so only the explicit expiry can find it. */
+    mock_entry *e = entries[EXPLICIT_BUCKET_SIZE];
+    ASSERT_TRUE(vsetRemoveEntryWithExpiry(&set, mockGetZeroExpiry, e, EXPLICIT_LATE_EXPIRY));
+    ASSERT_EQ(vsetSize(&set), (size_t)(2 * EXPLICIT_BUCKET_SIZE - 1));
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    vsetRelease(&set);
+    for (int i = 0; i < 2 * EXPLICIT_BUCKET_SIZE; i++) mockFreeEntry(entries[i]);
+}
+
+TEST_F(VsetTest, TestVsetRemoveEntryWithWrongExplicitExpiryLeavesSetUnchanged) {
+    vset set;
+    vsetInit(&set);
+
+    mock_entry *entries[2 * EXPLICIT_BUCKET_SIZE];
+    mockFillTwoRaxBuckets(&set, entries);
+
+    /* entries[0] was inserted under the early expiry. The late expiry names an
+     * existing, different bucket, so the lookup succeeds and the entry is not in it. */
+    mock_entry *e = entries[0];
+    ASSERT_FALSE(vsetRemoveEntryWithExpiry(&set, mockGetExpiry, e, EXPLICIT_LATE_EXPIRY));
+    ASSERT_EQ(vsetSize(&set), (size_t)(2 * EXPLICIT_BUCKET_SIZE));
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    /* The entry is still there and is removable with its real expiry. */
+    ASSERT_TRUE(vsetRemoveEntryWithExpiry(&set, mockGetExpiry, e, EXPLICIT_EARLY_EXPIRY));
+    ASSERT_EQ(vsetSize(&set), (size_t)(2 * EXPLICIT_BUCKET_SIZE - 1));
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    vsetRelease(&set);
+    for (int i = 0; i < 2 * EXPLICIT_BUCKET_SIZE; i++) mockFreeEntry(entries[i]);
+}
+
+TEST_F(VsetTest, TestVsetRemoveEntryWithExplicitExpiryNotPresent) {
+    vset set;
+    vsetInit(&set);
+
+    mock_entry *present = mockCreateEntry("present", 1000LL);
+    mock_entry *missing = mockCreateEntry("missing", 1000LL);
+    ASSERT_TRUE(vsetAddEntry(&set, mockGetExpiry, present));
+
+    /* Same expiry bucket, but the entry was never added. */
+    ASSERT_FALSE(vsetRemoveEntryWithExpiry(&set, mockGetExpiry, missing, 1000LL));
+    ASSERT_EQ(vsetSize(&set), (size_t)1);
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    ASSERT_TRUE(vsetRemoveEntryWithExpiry(&set, mockGetExpiry, present, 1000LL));
+    ASSERT_EQ(vsetSize(&set), (size_t)0);
+
+    vsetRelease(&set);
+    mockFreeEntry(present);
+    mockFreeEntry(missing);
+}
+
+TEST_F(VsetTest, TestVsetRemoveEntryWithExplicitExpiryNotPresentRax) {
+    vset set;
+    vsetInit(&set);
+
+    mock_entry *entries[2 * EXPLICIT_BUCKET_SIZE];
+    mockFillTwoRaxBuckets(&set, entries);
+
+    /* Early bucket exists, but this entry was never added to it. */
+    mock_entry *missing = mockCreateEntry("explicit_never_added", EXPLICIT_EARLY_EXPIRY);
+    ASSERT_FALSE(vsetRemoveEntryWithExpiry(&set, mockGetExpiry, missing, EXPLICIT_EARLY_EXPIRY));
+    ASSERT_EQ(vsetSize(&set), (size_t)(2 * EXPLICIT_BUCKET_SIZE));
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    vsetRelease(&set);
+    for (int i = 0; i < 2 * EXPLICIT_BUCKET_SIZE; i++) mockFreeEntry(entries[i]);
+    mockFreeEntry(missing);
+}

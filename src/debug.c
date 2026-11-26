@@ -405,6 +405,93 @@ void mallctl_string(client *c, robj **argv, int argc) {
 }
 #endif
 
+/* Consistency check of the per-DB volatile items index (DEBUG HFE-INDEX-CHECK).
+ * Read-only. Returns NULL when the index and keys_with_volatile_items agree, or
+ * an sds error message that names the first failing key. An index entry is
+ * never dereferenced: it is matched by pointer against the keys the kvstore
+ * holds, so an entry whose hash is gone is reported without touching it. */
+static sds hfeIndexFail(const char *reason, robj *o) {
+    sds msg = sdsnew("HFE-INDEX-CHECK: ");
+    if (o) {
+        msg = sdscat(msg, "key ");
+        msg = sdscatrepr(msg, objectGetKey(o), sdslen(objectGetKey(o)));
+        msg = sdscat(msg, ": ");
+    }
+    return sdscat(msg, reason);
+}
+
+sds hfeIndexCheckDb(serverDb *db) {
+    sds err = NULL;
+    rax *live = raxNew(); /* hashes in the kvstore, by pointer */
+    rax *seen = raxNew(); /* hashes found in the index, by pointer */
+    void *next;
+
+    kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys_with_volatile_items, HASHTABLE_ITER_SAFE);
+    while (!err && kvstoreIteratorNext(kvs_it, &next)) {
+        robj *o = next;
+        raxInsert(live, (unsigned char *)&o, sizeof(o), o, NULL);
+        long long cache = hashTypeGetTrackedExpiry(o);
+        if (!hashTypeHasVolatileFields(o)) {
+            if (cache != VOLATILE_TRACKED_NOT_INDEXED) err = hfeIndexFail("hash without volatile fields has a cache", o);
+        } else if (cache == VOLATILE_TRACKED_NOT_INDEXED) {
+            err = hfeIndexFail("hash with volatile fields is not in the index", o);
+        } else if (cache > hashTypeGetEarliestExpiry(o)) {
+            err = hfeIndexFail("cached expiry is later than the earliest field expiry", o);
+        }
+    }
+    kvstoreIteratorRelease(kvs_it);
+
+    if (!err) {
+        vsetIterator it;
+        vsetInitIterator(&db->volatile_items_by_expiry, &it);
+        void *entry;
+        while (!err && vsetNext(&it, &entry)) {
+            robj *o = dbIndexUntag(entry);
+            void *found;
+            if (!raxFind(live, (unsigned char *)&o, sizeof(o), &found)) {
+                err = sdscatprintf(sdsnew("HFE-INDEX-CHECK: "), "index entry %p is not in keys_with_volatile_items", (void *)o);
+            } else if (!hashTypeHasVolatileFields(o)) {
+                err = hfeIndexFail("index entry is a hash without volatile fields", o);
+            } else if (!raxTryInsert(seen, (unsigned char *)&o, sizeof(o), o, NULL)) {
+                err = hfeIndexFail("hash appears more than once in the index", o);
+            }
+        }
+        vsetResetIterator(&it);
+    }
+
+    if (!err) {
+        raxIterator ri;
+        raxStart(&ri, live);
+        raxSeek(&ri, "^", NULL, 0);
+        while (!err && raxNext(&ri)) {
+            robj *o = ri.data;
+            void *found;
+            if (hashTypeHasVolatileFields(o) && !raxFind(seen, (unsigned char *)&o, sizeof(o), &found))
+                err = hfeIndexFail("hash with volatile fields is not in the index", o);
+        }
+        raxStop(&ri);
+    }
+
+    if (!err && vsetSize(&db->volatile_items_by_expiry) != raxSize(seen))
+        err = sdsnew("HFE-INDEX-CHECK: index size does not match its entries");
+    raxFree(live);
+    raxFree(seen);
+    return err;
+}
+
+/* Run the check on every created DB. Returns NULL or an sds error message. */
+sds hfeIndexCheck(void) {
+    serverDb *db;
+    forEachCreatedDb(db) {
+        sds err = hfeIndexCheckDb(db);
+        if (err) {
+            err = sdscatprintf(err, " (db %d)", db->id);
+            return err;
+        }
+    }
+    return NULL;
+}
+
 void debugCommand(client *c) {
     if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "help")) {
         const char *help[] = {
@@ -431,6 +518,9 @@ void debugCommand(client *c) {
             "    Create a memory leak of the input string.",
             "LOG <message>",
             "    Write <message> to the server log.",
+            "HFE-INDEX-CHECK",
+            "    Check the per-DB index of hashes with volatile fields against the keys tracked",
+            "    for them. Reply OK, or an error naming the first inconsistent key.",
             "HTSTATS <dbid> [full]",
             "    Return hash table statistics of the specified database.",
             "HTSTATS-KEY <key> [full]",
@@ -1064,6 +1154,13 @@ void debugCommand(client *c) {
         changeReplicationId();
         clearReplicationId2();
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "hfe-index-check") && c->argc == 2) {
+        sds err = hfeIndexCheck();
+        if (err) {
+            addReplyErrorSds(c, err);
+        } else {
+            addReply(c, shared.ok);
+        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "stringmatch-test") && c->argc == 2) {
         stringmatchlen_fuzz_test();
         addReplyStatus(c, "Apparently the server did not crash: test passed");
