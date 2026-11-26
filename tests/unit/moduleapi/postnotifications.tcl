@@ -148,6 +148,42 @@ tags "modules" {
             close_replication_stream $repl
         }
 
+        test {Test active hash field expire when a post job deletes or replaces the key} {
+            r flushall
+            # f2 has no TTL, so the expired batch leaves the hash in place, and only the
+            # post job deletes the key or replaces it with a string.
+            r hset hexpired_del_x f1 v1 f2 v2
+            r hset hexpired_set_x f1 v1 f2 v2
+            r hpexpire hexpired_del_x 10 FIELDS 1 f1
+            r hpexpire hexpired_set_x 10 FIELDS 1 f1
+
+            wait_for_condition 100 50 {
+                [r exists hexpired_del_x] == 0 && [r type hexpired_set_x] eq {string}
+            } else {
+                fail "Post jobs did not delete or replace the keys"
+            }
+            assert_equal {replaced} [r get hexpired_set_x]
+            assert_equal {PONG} [r ping]
+        }
+
+        test {Test active hash field expire when a post job replaces the key with a raw string} {
+            r flushall
+            # f2 has no TTL, so the hash is not empty after the expired batch. With the raw
+            # SET, dbSetValue swaps the value in place, so the key keeps its robj and its
+            # type becomes string. The object type check after the post jobs must stop the
+            # reclaim there.
+            r hset hexpired_raw_x f1 v1 f2 v2
+            r hpexpire hexpired_raw_x 10 FIELDS 1 f1
+
+            wait_for_condition 100 50 {
+                [r type hexpired_raw_x] eq {string}
+            } else {
+                fail "Post job did not replace the hash with a raw string"
+            }
+            assert_equal {199} [r strlen hexpired_raw_x]
+            assert_equal {PONG} [r ping]
+        }
+
         test {Test eviction} {
             r flushall
             set repl [attach_to_replication_stream]
