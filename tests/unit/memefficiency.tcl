@@ -797,6 +797,135 @@ run_solo {defrag} {
         }
     }
 
+    # HFE index buckets (the index defrag stage). The index holds one entry per
+    # hash with volatile fields. Deleting every other hash fragments the buckets.
+    # DEBUG HFE-INDEX-DEFRAG-STATS replies one integer: the number of
+    # vsetScanDefrag calls the index defrag stage made. CONFIG RESETSTAT clears it.
+    proc hfe_index_defrag_fill {rd n} {
+        set pending 0
+        for {set i 0} {$i < $n} {incr i} {
+            $rd hsetex hidx$i PX 600000 FIELDS 1 f v
+            if {[incr pending] == 1000} {
+                for {set j 0} {$j < $pending} {incr j} {$rd read}
+                set pending 0
+            }
+        }
+        for {set j 0} {$j < $pending} {incr j} {$rd read}
+    }
+
+    proc hfe_index_defrag_delete_half {rd n} {
+        set pending 0
+        for {set i 0} {$i < $n} {incr i 2} {
+            $rd del hidx$i
+            if {[incr pending] == 1000} {
+                for {set j 0} {$j < $pending} {incr j} {$rd read}
+                set pending 0
+            }
+        }
+        for {set j 0} {$j < $pending} {incr j} {$rd read}
+    }
+
+    proc hfe_index_defrag_visits {} {
+        if {[catch {r debug hfe-index-defrag-stats} res]} {
+            fail "DEBUG HFE-INDEX-DEFRAG-STATS is not available: $res"
+        }
+        return $res
+    }
+
+    proc test_hfe_index_defrag {type} {
+        set n 20000
+
+        test "Active Defrag HFE index buckets: defrag cycle with churn keeps the index: $type" {
+            r flushall
+            set rd [valkey_deferring_client]
+            hfe_index_defrag_fill $rd $n
+            hfe_index_defrag_delete_half $rd $n
+            $rd close
+
+            r config resetstat
+            # The index here is a few MB, far below the default 100mb ignore
+            # threshold, so lower it or the cycle never starts.
+            r config set active-defrag-ignore-bytes 100kb
+            r config set active-defrag-cycle-min 40
+            r config set active-defrag-cycle-max 60
+            r config set activedefrag yes
+            wait_for_condition 100 50 {
+                [s active_defrag_running] == 1 || [s active_defrag_hits] > 0
+            } else {
+                fail "active defrag did not start"
+            }
+            # With this little data the fragmentation may never drop under the
+            # threshold, so the cycle does not end on its own. Wait until the
+            # index stage has visited the index, then stop the cycle.
+            wait_for_condition 1000 50 {
+                [hfe_index_defrag_visits] > 0
+            } else {
+                fail "index defrag stage did not visit the index"
+            }
+            r config set activedefrag no
+            wait_for_condition 1000 50 {
+                [s active_defrag_running] == 0
+            } else {
+                fail "active defrag cycle did not stop"
+            }
+
+            assert_equal OK [r debug hfe-index-check]
+            assert {[hfe_index_defrag_visits] > 0}
+        }
+
+        test "Active Defrag HFE index buckets: SWAPDB during a defrag cycle: $type" {
+            r flushall
+            set rd [valkey_deferring_client]
+            hfe_index_defrag_fill $rd $n
+            hfe_index_defrag_delete_half $rd $n
+            $rd close
+
+            r config resetstat
+            # The index here is a few MB, far below the default 100mb ignore
+            # threshold, so lower it or the cycle never starts.
+            r config set active-defrag-ignore-bytes 100kb
+            r config set active-defrag-cycle-min 40
+            r config set active-defrag-cycle-max 60
+            r config set activedefrag yes
+            wait_for_condition 100 50 {
+                [s active_defrag_running] == 1 || [s active_defrag_hits] > 0
+            } else {
+                fail "active defrag did not start"
+            }
+            # Swap the populated DB 9 with the empty DB 10 while the cycle runs.
+            r swapdb 9 10
+            wait_for_condition 1000 50 {
+                [hfe_index_defrag_visits] > 0
+            } else {
+                fail "index defrag stage did not visit the index after SWAPDB"
+            }
+            r config set activedefrag no
+            wait_for_condition 1000 50 {
+                [s active_defrag_running] == 0
+            } else {
+                fail "active defrag cycle did not stop after SWAPDB"
+            }
+
+            assert_equal OK [r debug hfe-index-check]
+            r swapdb 9 10
+            assert_equal OK [r debug hfe-index-check]
+        }
+
+        test "Active Defrag HFE index buckets: activedefrag no never runs the stage: $type" {
+            r flushall
+            r config set activedefrag no
+            set rd [valkey_deferring_client]
+            hfe_index_defrag_fill $rd $n
+            hfe_index_defrag_delete_half $rd $n
+            $rd close
+
+            r config resetstat
+            after 500
+            assert_equal OK [r debug hfe-index-check]
+            assert_equal 0 [hfe_index_defrag_visits]
+        }
+    }
+
     set standalone_tags [list defrag external:skip standalone]
     set cluster_tags [list defrag external:skip cluster]
     set aof_overrides [list appendonly yes auto-aof-rewrite-percentage 0 save "" lazyfree-lazy-user-del no]
@@ -815,6 +944,7 @@ run_solo {defrag} {
     lappend tests [list test_pubsub_pending_reply standalone $std_overrides]
     lappend tests [list test_tracking_table standalone $std_overrides]
     lappend tests [list test_defrag_later_type_change standalone $std_overrides]
+    lappend tests [list test_hfe_index_defrag standalone $std_overrides]
 
     lappend tests [list test_main_dictionary cluster $std_overrides]
     lappend tests [list test_eval_scripts cluster $std_overrides]
