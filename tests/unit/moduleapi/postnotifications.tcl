@@ -1,5 +1,11 @@
 set testmodule [file normalize tests/modules/postnotifications.so]
 
+# Current value of the expired_fields stat of the server "r" talks to.
+proc postnotif_expired_fields {} {
+    regexp {expired_fields:([0-9]+)} [r info stats] -> value
+    return $value
+}
+
 tags "modules" {
     start_server {} {
         r module load $testmodule with_key_events
@@ -148,21 +154,36 @@ tags "modules" {
             close_replication_stream $repl
         }
 
-        test {Test active hash field expire when a post job deletes or replaces the key} {
+        test {Test active hash field expire when a post job deletes the key} {
             r flushall
             # f2 has no TTL, so the expired batch leaves the hash in place, and only the
-            # post job deletes the key or replaces it with a string.
+            # post job deletes the key.
             r hset hexpired_del_x f1 v1 f2 v2
-            r hset hexpired_set_x f1 v1 f2 v2
             r hpexpire hexpired_del_x 10 FIELDS 1 f1
+
+            wait_for_condition 100 50 {
+                [r exists hexpired_del_x] == 0
+            } else {
+                fail "Post job did not delete the key"
+            }
+            assert_equal OK [r debug hfe-index-check]
+            assert_equal {PONG} [r ping]
+        }
+
+        test {Test active hash field expire when a post job replaces the key with a string} {
+            r flushall
+            # f2 has no TTL, so the expired batch leaves the hash in place, and only the
+            # post job replaces the key with a string.
+            r hset hexpired_set_x f1 v1 f2 v2
             r hpexpire hexpired_set_x 10 FIELDS 1 f1
 
             wait_for_condition 100 50 {
-                [r exists hexpired_del_x] == 0 && [r type hexpired_set_x] eq {string}
+                [r type hexpired_set_x] eq {string}
             } else {
-                fail "Post jobs did not delete or replace the keys"
+                fail "Post job did not replace the key with a string"
             }
             assert_equal {replaced} [r get hexpired_set_x]
+            assert_equal OK [r debug hfe-index-check]
             assert_equal {PONG} [r ping]
         }
 
@@ -237,6 +258,79 @@ tags "modules" {
                 fail "Post job did not replace the hash with a raw string"
             }
             assert_equal {199} [r strlen hexpired_raw_x]
+            assert_equal OK [r debug hfe-index-check]
+            assert_equal {PONG} [r ping]
+        }
+
+        test {Test active hash field expire: a post job deletes a hash the expire loop holds} {
+            r flushall
+            r del xdel_victim hexpired_xdel_a
+            # Active expire is off while the layout is built, so nothing is reclaimed early.
+            r debug set-active-expire 0
+
+            # xdel_victim has 200 fields, so it is a RAX set. It is due at about now+1 ms, so
+            # the loop pops it first, reclaims 80 fields on its first visit, and holds it.
+            set pairs {}
+            set fields {}
+            for {set i 0} {$i < 200} {incr i} {
+                lappend pairs f$i v$i
+                lappend fields f$i
+            }
+            r hset xdel_victim {*}$pairs
+            r hpexpire xdel_victim 1 FIELDS 200 {*}$fields
+
+            # A is due after the window end of xdel_victim's index bucket, so the hold is
+            # taken before the post job of A runs.
+            r hset hexpired_xdel_a f1 v1
+            r hpexpire hexpired_xdel_a 8300 FIELDS 1 f1
+            set before [postnotif_expired_fields]
+
+            after 8500
+            r debug set-active-expire 1
+
+            wait_for_condition 200 50 {
+                [r exists xdel_victim] == 0 && [r exists hexpired_xdel_a] == 0
+            } else {
+                fail "Post job did not delete xdel_victim, or hexpired_xdel_a was not reclaimed"
+            }
+            # 80 fields from xdel_victim on its first visit, and 1 from A. A +1 result means the
+            # post job ran before the hold, and the held path was not reached.
+            assert_equal [expr {$before + 81}] [postnotif_expired_fields]
+            assert_equal OK [r debug hfe-index-check]
+            assert_equal {PONG} [r ping]
+        }
+
+        test {Test active hash field expire: a post job replaces the popped hash with a new volatile hash} {
+            r flushall
+            r del xrep_done
+            r hset hexpired_xrep_h keep0 v0 f0 v0
+            r hpexpire hexpired_xrep_h 100 FIELDS 1 f0
+            set before [postnotif_expired_fields]
+
+            wait_for_condition 100 50 {
+                [r exists xrep_done] == 1
+            } else {
+                fail "Post job did not replace hexpired_xrep_h"
+            }
+            assert_equal hash [r type hexpired_xrep_h]
+            assert_equal 1 [r hexists hexpired_xrep_h keep]
+            assert_equal 1 [r hexists hexpired_xrep_h newf]
+            assert_equal OK [r debug hfe-index-check]
+
+            # HLEN counts fields that are not reclaimed yet. Reads skip expired fields without
+            # deleting them, so only HLEN shows that newf was reclaimed through the index.
+            wait_for_condition 100 50 {
+                [r hlen hexpired_xrep_h] == 1
+            } else {
+                fail "newf was not reclaimed through the index"
+            }
+            assert_equal hash [r type hexpired_xrep_h]
+            assert_equal 1 [r hexists hexpired_xrep_h keep]
+            # The post job ran once: a second hexpired for newf finds xrep_done set.
+            assert_equal 1 [r exists xrep_done]
+            # f0 is reclaimed first, then newf.
+            assert_equal [expr {$before + 2}] [postnotif_expired_fields]
+            assert_equal OK [r debug hfe-index-check]
             assert_equal {PONG} [r ping]
         }
 
