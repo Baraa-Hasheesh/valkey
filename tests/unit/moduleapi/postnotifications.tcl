@@ -1,5 +1,13 @@
 set testmodule [file normalize tests/modules/postnotifications.so]
 
+# Runs the C1 test command. A server without it fails only the test that needs it.
+proc postnotif_action {args} {
+    if {[catch {r postnotif.action {*}$args} res]} {
+        fail "postnotif.action is not available: $res"
+    }
+    return $res
+}
+
 # Current value of the expired_fields stat of the server "r" talks to.
 proc postnotif_expired_fields {} {
     regexp {expired_fields:([0-9]+)} [r info stats] -> value
@@ -211,35 +219,221 @@ tags "modules" {
             r del xdel_victim hexpired_xdel_a
             # Active expire is off while the layout is built, so nothing is reclaimed early.
             r debug set-active-expire 0
+            r config set active-expire-effort 10
 
-            # xdel_victim has 200 fields, so it is a RAX set. It is due at about now+1 ms, so
-            # the loop pops it first, reclaims 80 fields on its first visit, and holds it.
+            # Absolute times (HPEXPIREAT), so the write speed does not move the order. Each group
+            # is in its own index window (8192 ms, and entries inside one window are not sorted):
+            #   base        the victim's 80 early fields
+            #   base+9000   1100 filler hashes, one field each
+            #   base+18000  the victim's 120 late fields
+            #   base+27000  hexpired_xdel_a, one field
+            # The loop pops up to 1024 due hashes per call, in index order. The first batch is
+            # the victim and 1023 fillers, so A is in the second batch. The victim's first visit
+            # reclaims its 80 early fields. A's post job deletes the victim after A's visit.
+            # With the hold, the victim is not visited again before A. Without the hold, the
+            # victim (re-inserted at base+18000, before A at base+27000) is popped again in the
+            # second batch, reclaims 80 more late fields before A, and the count below is wrong.
+            set base [expr {[clock milliseconds] + 3000}]
             set pairs {}
-            set fields {}
+            set early {}
+            set late {}
             for {set i 0} {$i < 200} {incr i} {
                 lappend pairs f$i v$i
-                lappend fields f$i
+                if {$i < 80} {lappend early f$i} else {lappend late f$i}
             }
             r hset xdel_victim {*}$pairs
-            r hpexpire xdel_victim 1 FIELDS 200 {*}$fields
+            r hpexpireat xdel_victim $base FIELDS 80 {*}$early
 
-            # A is due after the window end of xdel_victim's index bucket, so the hold is
-            # taken before the post job of A runs.
+            set wr [valkey_deferring_client]
+            for {set i 0} {$i < 1100} {incr i} {
+                $wr hset filler:$i f v
+                $wr hpexpireat filler:$i [expr {$base + 9000}] FIELDS 1 f
+            }
+            for {set i 0} {$i < 2200} {incr i} {
+                $wr read
+            }
+            $wr close
+
+            r hpexpireat xdel_victim [expr {$base + 18000}] FIELDS 120 {*}$late
             r hset hexpired_xdel_a f1 v1
-            r hpexpire hexpired_xdel_a 8300 FIELDS 1 f1
+            r hpexpireat hexpired_xdel_a [expr {$base + 27000}] FIELDS 1 f1
             set before [postnotif_expired_fields]
 
-            after 8500
-            r debug set-active-expire 1
-
-            wait_for_condition 200 50 {
-                [r exists xdel_victim] == 0 && [r exists hexpired_xdel_a] == 0
+            wait_for_condition 800 50 {
+                [clock milliseconds] > $base + 27100
             } else {
-                fail "Post job did not delete xdel_victim, or hexpired_xdel_a was not reclaimed"
+                fail "Clock did not pass the field deadlines"
             }
-            # 80 fields from xdel_victim on its first visit, and 1 from A. A +1 result means the
-            # post job ran before the hold, and the held path was not reached.
-            assert_equal [expr {$before + 81}] [postnotif_expired_fields]
+            # Enable active expiry and keep the server busy past the next serverCron in the same
+            # EXEC, so the pass is a serverCron slow cycle. A fast cycle (beforeSleep, 1000 us)
+            # cannot visit 1100 fillers before the time cap, and the cap re-inserts the held victim
+            # before A, which hides the hold.
+            set cap_before [s expired_time_cap_reached_count]
+            r multi
+            r debug set-active-expire 1
+            r debug sleep 0.2
+            r exec
+
+            wait_for_condition 300 50 {
+                [r exists xdel_victim] == 0 && [r exists hexpired_xdel_a] == 0 && [llength [r keys filler:*]] == 0
+            } else {
+                fail "Post job did not delete xdel_victim, or hexpired_xdel_a or the fillers were not reclaimed: victim [r exists xdel_victim] a [r exists hexpired_xdel_a] fillers [llength [r keys filler:*]] cap [s expired_time_cap_reached_count] stats [postnotif_expired_fields]"
+            }
+            r config set active-expire-effort 1
+            # 1100 filler fields, 80 from xdel_victim on its first visit, and 1 from A. More than
+            # 80 from the victim means it was visited again before A.
+            # Under valgrind the pass can hit the time cap, which re-inserts the held victim before A
+            # (see the layout note above), so the exact count does not hold. The hold is then checked
+            # only on a normal build. The victim, A and the fillers are still reclaimed, and the count
+            # is bounded: at least the first visit, and at most the whole victim plus the fillers and A.
+            if {$::valgrind && [s expired_time_cap_reached_count] != $cap_before} {
+                assert_range [postnotif_expired_fields] [expr {$before + 1100 + 81}] [expr {$before + 1100 + 201}] "cap [s expired_time_cap_reached_count] visited [s expired_fields]"
+                puts "Time cap hit under valgrind, exact visit count not checked"
+            } else {
+                assert_equal [expr {$before + 1100 + 81}] [postnotif_expired_fields] "cap [s expired_time_cap_reached_count] visited [s expired_fields]"
+            }
+            assert_equal OK [r debug hfe-index-check]
+            assert_equal {PONG} [r ping]
+        }
+
+        test {Test active hash field expire: SWAPDB from a post job while a hash is held} {
+            # Needs C1: postnotif.action <trigger-key> swapdb. The big hash is due in an earlier window,
+            # so it is popped first and held after its 80-field visit. The trigger is due in a later
+            # window, so its post job (SWAPDB 0 9) runs while the big hash is held.
+            r flushall
+            # The runtest client starts in db 9, so select db 0 explicitly before writing.
+            r select 0
+            # Checked before any setting changes, so a missing C1 leaves the expire state as it was.
+            assert_equal OK [postnotif_action hexpired_act_swap swapdb]
+            r debug set-active-expire 0
+            r config set active-expire-effort 10
+            set base [expr {[clock milliseconds] + 3000}]
+            set pairs {}
+            set names {}
+            for {set i 0} {$i < 200} {incr i} {
+                lappend pairs f$i v$i
+                lappend names f$i
+            }
+            # "keep" has no TTL, so the hash survives the reclaim and HLEN in db 9 is 1 afterwards.
+            r hset hexpired_act_big {*}$pairs keep 1
+            r hpexpireat hexpired_act_big $base FIELDS 200 {*}$names
+            # Marker in db 0 (selected above). SWAPDB 0 9 moves it to db 9, which proves the swap ran.
+            r set swap_marker 1
+            r hset hexpired_act_swap f1 v1
+            r hpexpireat hexpired_act_swap [expr {$base + 9000}] FIELDS 1 f1
+
+            wait_for_condition 800 50 {
+                [clock milliseconds] > $base + 9100
+            } else {
+                fail "Clock did not pass the field deadlines"
+            }
+            r multi
+            r debug set-active-expire 1
+            r debug sleep 0.2
+            r exec
+
+            # After the swap, the moved hash and the marker are in db 9 and db 0 is empty.
+            r select 9
+            wait_for_condition 300 50 {
+                [r hlen hexpired_act_big] == 1
+            } else {
+                fail "The held hash was not reclaimed to its non-volatile field in db 9 after SWAPDB: hlen [r hlen hexpired_act_big] exists marker [r exists swap_marker]"
+            }
+            assert_equal 1 [r hexists hexpired_act_big keep]
+            assert_equal 1 [r exists swap_marker]
+            catch {r debug hfe-index-check} res
+            assert_equal OK $res
+            r select 0
+            assert_equal 0 [r exists hexpired_act_big]
+            assert_equal 0 [r exists swap_marker]
+            catch {r debug hfe-index-check} res
+            assert_equal OK $res
+            assert_equal {PONG} [r ping]
+            r select 9
+        }
+
+        test {Test active hash field expire: a post job HSETs a held hash in the same pass, and the pass is bounded} {
+            # Needs C1: postnotif.action <trigger-key> hset <target-key>. The target is the held hash (200
+            # due fields, held after its first 80). The trigger is due in a later window. The post job's
+            # HSET re-indexes the held hash, so it may be visited again in the pass. The test asserts the
+            # bound (at most one visit per 80 due fields, plus one), not the hold.
+            r flushall
+            assert_equal OK [postnotif_action hexpired_act_hset hset hexpired_act_big]
+            r debug set-active-expire 0
+            r config set active-expire-effort 10
+            set base [expr {[clock milliseconds] + 3000}]
+            set pairs {}
+            set names {}
+            for {set i 0} {$i < 200} {incr i} {
+                lappend pairs f$i v$i
+                lappend names f$i
+            }
+            r hset hexpired_act_big {*}$pairs
+            r hpexpireat hexpired_act_big $base FIELDS 200 {*}$names
+            r hset hexpired_act_hset f1 v1
+            r hpexpireat hexpired_act_hset [expr {$base + 9000}] FIELDS 1 f1
+            set visits_before [dict get [r debug hfe-fields-stats] visited]
+
+            wait_for_condition 800 50 {
+                [clock milliseconds] > $base + 9100
+            } else {
+                fail "Clock did not pass the field deadlines"
+            }
+            r multi
+            r debug set-active-expire 1
+            r debug sleep 0.2
+            r exec
+
+            wait_for_condition 300 50 {
+                [r hlen hexpired_act_big] == 1 && [r exists hexpired_act_hset] == 0
+            } else {
+                fail "Due fields of the held hash were not reclaimed after the HSET from the post job"
+            }
+            assert_equal 1 [r hexists hexpired_act_big f_post]
+            # Trigger: 1 visit. Big: ceil(200/80) = 3 visits, plus at most one re-visit from the HSET.
+            set visits [expr {[dict get [r debug hfe-fields-stats] visited] - $visits_before}]
+            assert {$visits <= 1 + 3 + 1}
+            assert_equal OK [r debug hfe-index-check]
+            assert_equal {PONG} [r ping]
+        }
+
+        test {Test active hash field expire: a post job HSETs the popped hash itself, and the pass is bounded} {
+            # Needs C1: postnotif.action <trigger-key> hset (target defaults to the trigger). The popped hash
+            # is its own trigger: its first visit reclaims 80 fields, and the post job HSETs it while it is held.
+            r flushall
+            assert_equal OK [postnotif_action hexpired_act_self hset]
+            r debug set-active-expire 0
+            r config set active-expire-effort 10
+            set base [expr {[clock milliseconds] + 3000}]
+            set pairs {}
+            set names {}
+            for {set i 0} {$i < 200} {incr i} {
+                lappend pairs f$i v$i
+                lappend names f$i
+            }
+            r hset hexpired_act_self {*}$pairs
+            r hpexpireat hexpired_act_self $base FIELDS 200 {*}$names
+            set visits_before [dict get [r debug hfe-fields-stats] visited]
+
+            wait_for_condition 800 50 {
+                [clock milliseconds] > $base + 100
+            } else {
+                fail "Clock did not pass the field deadlines"
+            }
+            r multi
+            r debug set-active-expire 1
+            r debug sleep 0.2
+            r exec
+
+            wait_for_condition 300 50 {
+                [r hlen hexpired_act_self] == 1
+            } else {
+                fail "Due fields of the popped hash were not reclaimed after its own HSET from the post job"
+            }
+            assert_equal 1 [r hexists hexpired_act_self f_post]
+            # 200 due fields take 3 visits of 80, plus at most one re-visit from the HSET.
+            set visits [expr {[dict get [r debug hfe-fields-stats] visited] - $visits_before}]
+            assert {$visits <= 3 + 1}
             assert_equal OK [r debug hfe-index-check]
             assert_equal {PONG} [r ping]
         }
@@ -344,6 +538,62 @@ tags "modules" {
                 {exec}
             }
             close_replication_stream $repl
+        }
+    }
+}
+
+tags "modules external:skip" {
+    start_server {overrides {save {} forkless-infrastructure-enabled yes forkless-policy prefer-forkless}} {
+        r module load $testmodule handle-forkless
+
+        test {Test active hash field expire: a hash a post job puts in use during a forkless save is requeued} {
+            # The trigger and the victim are due in one batch, the trigger first. The trigger's post job
+            # HSETs the victim. During a forkless save that write expedites the victim, which puts it in
+            # use until the save thread writes it, and the HSET fails with -INUSE. The pass must then
+            # requeue the victim instead of reclaiming its fields in place.
+            r flushall
+            r debug populate 10000 filler 10
+            assert_equal OK [postnotif_action hexpired_fk_trig hset hexpired_fk_victim]
+            r debug set-active-expire 0
+            set base [expr {[clock milliseconds] + 1000}]
+            r hset hexpired_fk_trig f v keep k
+            r hpexpireat hexpired_fk_trig $base FIELDS 1 f
+            r hset hexpired_fk_victim f v keep k
+            r hpexpireat hexpired_fk_victim [expr {$base + 500}] FIELDS 1 f
+            wait_for_condition 100 50 {
+                [clock milliseconds] > $base + 600
+            } else {
+                fail "Clock did not pass the field deadlines"
+            }
+            set requeued_before [dict get [r debug hfe-fields-stats] requeued]
+
+            # About 10s of iteration over the 10000 filler keys.
+            r config set rdb-key-save-delay 1000
+            r bgsave
+            assert_equal 1 [s rdb_bgsave_in_progress]
+            assert_equal forkless [s rdb_current_bgsave_type]
+            r debug set-active-expire 1
+
+            wait_for_condition 100 20 {
+                [r hlen hexpired_fk_trig] == 1
+            } else {
+                fail "The trigger's due field was not reclaimed"
+            }
+            # The post job's HSET was refused: the victim was in use.
+            assert_equal 0 [r hexists hexpired_fk_victim f_post]
+            set requeued [expr {[dict get [r debug hfe-fields-stats] requeued] - $requeued_before}]
+            assert {$requeued >= 1}
+            assert_equal 1 [s rdb_bgsave_in_progress]
+
+            # Once the save is done the victim is no longer in use, and its due field is reclaimed.
+            r config set rdb-key-save-delay 0
+            waitForBgsave r
+            wait_for_condition 100 50 {
+                [r hlen hexpired_fk_victim] == 1
+            } else {
+                fail "The victim's due field was not reclaimed after the save"
+            }
+            assert_equal OK [r debug hfe-index-check]
         }
     }
 }

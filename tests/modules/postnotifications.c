@@ -51,6 +51,7 @@
 #include "valkeymodule.h"
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <pthread.h>
 
@@ -192,6 +193,62 @@ static void KeySpace_PostNotificationReplaceHash(ValkeyModuleCtx *ctx, void *pd)
     ValkeyModule_FreeCallReply(rep);
 }
 
+/* One-shot actions armed by "postnotif.action <trigger-key> <swapdb|hset> [<target-key>]". When the "hexpired"
+ * post job of the trigger key runs, the action is performed once and cleared. */
+#define POSTNOTIF_MAX_ACTIONS 8
+#define POSTNOTIF_KEY_MAX 128
+typedef struct {
+    int used;
+    int swapdb; /* 1: SWAPDB 0 9, 0: HSET <target> f_post v_post. */
+    char trigger[POSTNOTIF_KEY_MAX];
+    char target[POSTNOTIF_KEY_MAX];
+} PostNotifAction;
+static PostNotifAction postnotif_actions[POSTNOTIF_MAX_ACTIONS];
+
+static PostNotifAction *PostNotifFindAction(const char *key) {
+    for (int i = 0; i < POSTNOTIF_MAX_ACTIONS; i++) {
+        if (postnotif_actions[i].used && strcmp(postnotif_actions[i].trigger, key) == 0) return &postnotif_actions[i];
+    }
+    return NULL;
+}
+
+static void KeySpace_PostNotificationAction(ValkeyModuleCtx *ctx, void *pd) {
+    PostNotifAction *a = PostNotifFindAction(ValkeyModule_StringPtrLen(pd, NULL));
+    if (!a) return;
+    PostNotifAction act = *a;
+    a->used = 0; /* Clear first: the action itself can fire further hexpired events. */
+    ValkeyModuleCallReply *rep;
+    if (act.swapdb) {
+        rep = ValkeyModule_Call(ctx, "SWAPDB", "!cc", "0", "9");
+    } else {
+        rep = ValkeyModule_Call(ctx, "HSET", "!ccc", act.target, "f_post", "v_post");
+    }
+    ValkeyModule_FreeCallReply(rep);
+}
+
+static int PostNotifActionCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3 && argc != 4) return ValkeyModule_WrongArity(ctx);
+    size_t tl, al, gl = 0;
+    const char *trigger = ValkeyModule_StringPtrLen(argv[1], &tl);
+    const char *action = ValkeyModule_StringPtrLen(argv[2], &al);
+    const char *target = argc == 4 ? ValkeyModule_StringPtrLen(argv[3], &gl) : trigger;
+    if (argc == 3) gl = tl;
+    int swapdb = 0;
+    if (al == 6 && !strcasecmp(action, "swapdb")) swapdb = 1;
+    else if (!(al == 4 && !strcasecmp(action, "hset"))) return ValkeyModule_ReplyWithError(ctx, "ERR unknown action");
+    if (tl >= POSTNOTIF_KEY_MAX || gl >= POSTNOTIF_KEY_MAX) return ValkeyModule_ReplyWithError(ctx, "ERR key too long");
+    PostNotifAction *a = PostNotifFindAction(trigger);
+    for (int i = 0; !a && i < POSTNOTIF_MAX_ACTIONS; i++) {
+        if (!postnotif_actions[i].used) a = &postnotif_actions[i];
+    }
+    if (!a) return ValkeyModule_ReplyWithError(ctx, "ERR too many actions");
+    a->used = 1;
+    a->swapdb = swapdb;
+    memcpy(a->trigger, trigger, tl + 1);
+    memcpy(a->target, target, gl + 1);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 /* On hexpired for a "hexpired_del_", "hexpired_set_", "hexpired_raw_", "hexpired_xdel_" or
  * "hexpired_xrep_" key, add a post notification job that deletes the key, replaces it with a
  * string, deletes another key, or replaces it with a new volatile hash, while the hash
@@ -205,7 +262,9 @@ static int KeySpace_NotificationHashFieldExpired(ValkeyModuleCtx *ctx, int type,
 
     const char *key_str = ValkeyModule_StringPtrLen(key, NULL);
     ValkeyModulePostNotificationJobFunc job;
-    if (strncmp(key_str, "hexpired_del_", 13) == 0) {
+    if (PostNotifFindAction(key_str)) {
+        job = KeySpace_PostNotificationAction;
+    } else if (strncmp(key_str, "hexpired_del_", 13) == 0) {
         job = KeySpace_PostNotificationDelKey;
     } else if (strncmp(key_str, "hexpired_set_", 13) == 0) {
         job = KeySpace_PostNotificationReplaceKey;
@@ -339,14 +398,18 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     }
 
     int with_key_events = 0;
+    int options = VALKEYMODULE_OPTIONS_ALLOW_NESTED_KEYSPACE_NOTIFICATIONS;
     if (argc >= 1) {
         const char *arg = ValkeyModule_StringPtrLen(argv[0], 0);
         if (strcmp(arg, "with_key_events") == 0) {
             with_key_events = 1;
+        } else if (strcmp(arg, "handle-forkless") == 0) {
+            /* Lets the server use forkless saves with this module loaded. */
+            options |= VALKEYMODULE_OPTIONS_HANDLE_FORKLESS;
         }
     }
 
-    ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTIONS_ALLOW_NESTED_KEYSPACE_NOTIFICATIONS);
+    ValkeyModule_SetModuleOptions(ctx, options);
 
     if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_STRING, KeySpace_NotificationString) != VALKEYMODULE_OK){
         return VALKEYMODULE_ERR;
@@ -380,6 +443,11 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_CreateCommand(ctx, "postnotification.async_set", KeySpace_PostNotificationsAsyncSet,
                                       "write", 0, 0, 0) == VALKEYMODULE_ERR){
+        return VALKEYMODULE_ERR;
+    }
+
+    if (ValkeyModule_CreateCommand(ctx, "postnotif.action", PostNotifActionCommand, "write", 0, 0, 0) ==
+        VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }
 
