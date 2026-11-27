@@ -165,8 +165,36 @@ static void KeySpace_PostNotificationReplaceKeyRaw(ValkeyModuleCtx *ctx, void *p
     ValkeyModule_FreeCallReply(rep);
 }
 
-/* On hexpired for a "hexpired_del_", "hexpired_set_" or "hexpired_raw_" key, add a post
- * notification job that deletes the key, or replaces it with a string, while the hash fields
+/* Deletes the fixed key "xdel_victim", another hash that the active expire pass may hold. */
+static void KeySpace_PostNotificationDelVictim(ValkeyModuleCtx *ctx, void *pd) {
+    VALKEYMODULE_NOT_USED(pd);
+    ValkeyModuleCallReply* rep = ValkeyModule_Call(ctx, "del", "!c", "xdel_victim");
+    ValkeyModule_FreeCallReply(rep);
+}
+
+/* Replaces the hash with a new volatile hash of the same key. It runs once: "xrep_done"
+ * guards against the "hexpired" event of the new field. */
+static void KeySpace_PostNotificationReplaceHash(ValkeyModuleCtx *ctx, void *pd) {
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, "exists", "c", "xrep_done");
+    long long done = ValkeyModule_CallReplyInteger(rep);
+    ValkeyModule_FreeCallReply(rep);
+    if (done) return;
+
+    rep = ValkeyModule_Call(ctx, "set", "!cc", "xrep_done", "1");
+    ValkeyModule_FreeCallReply(rep);
+    rep = ValkeyModule_Call(ctx, "del", "!s", pd);
+    ValkeyModule_FreeCallReply(rep);
+    rep = ValkeyModule_Call(ctx, "hset", "!scc", pd, "keep", "k");
+    ValkeyModule_FreeCallReply(rep);
+    rep = ValkeyModule_Call(ctx, "hset", "!scc", pd, "newf", "v");
+    ValkeyModule_FreeCallReply(rep);
+    rep = ValkeyModule_Call(ctx, "hpexpire", "!scccc", pd, "1000", "FIELDS", "1", "newf");
+    ValkeyModule_FreeCallReply(rep);
+}
+
+/* On hexpired for a "hexpired_del_", "hexpired_set_", "hexpired_raw_", "hexpired_xdel_" or
+ * "hexpired_xrep_" key, add a post notification job that deletes the key, replaces it with a
+ * string, deletes another key, or replaces it with a new volatile hash, while the hash fields
  * are being reclaimed. */
 static int KeySpace_NotificationHashFieldExpired(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key){
     VALKEYMODULE_NOT_USED(type);
@@ -183,6 +211,10 @@ static int KeySpace_NotificationHashFieldExpired(ValkeyModuleCtx *ctx, int type,
         job = KeySpace_PostNotificationReplaceKey;
     } else if (strncmp(key_str, "hexpired_raw_", 13) == 0) {
         job = KeySpace_PostNotificationReplaceKeyRaw;
+    } else if (strncmp(key_str, "hexpired_xdel_", 14) == 0) {
+        job = KeySpace_PostNotificationDelVictim;
+    } else if (strncmp(key_str, "hexpired_xrep_", 14) == 0) {
+        job = KeySpace_PostNotificationReplaceHash;
     } else {
         return VALKEYMODULE_OK;
     }
