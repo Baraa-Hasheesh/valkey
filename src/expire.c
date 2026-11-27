@@ -196,8 +196,9 @@ static void fieldExpireReinsertHeld(serverDb *db, sds *held, size_t count) {
  * A popped hash is not in the index while it is reclaimed, so a post job that runs during the reclaim cannot find
  * a stale index entry. Afterwards the key is looked up by name and re-inserted if it still has volatile fields.
  * Hashes in use by a bgiteration or in an importing slot are re-queued at now + ACTIVE_EXPIRE_REQUEUE_MS.
- * A hash whose pop reclaims nothing (its index estimate was early) is kept out of the index until the pass ends,
- * so it neither spins the loop nor blocks the due hashes behind it.
+ * A hash that is still due after the reclaim (it hit the 80-field cap, or its index estimate was early) is kept out
+ * of the index until the pass ends, so it neither spins the loop nor gets a second visit before the other due hashes
+ * in this DB. The held names are re-inserted in fieldExpireReinsertHeld() when the loop exits.
  * Returns true when the time limit was hit. 'visited' and 'reclaimed' count hashes. */
 bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, long *visited, long *reclaimed) {
     sds *held = NULL;
@@ -233,11 +234,13 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
             if (!found || objectGetType(found) != OBJ_HASH || !hashTypeHasVolatileFields(found) ||
                 hashTypeGetTrackedExpiry(found) != VOLATILE_TRACKED_NOT_INDEXED) {
                 sdsfree(name);
-            } else if (expired) {
+            } else if (expired && hashTypeGetEarliestExpiry(found) > now) {
+                /* Reclaimed, and no field is due any more: back in the index at its real expiry. */
                 dbIndexTrack(db, found);
                 sdsfree(name);
             } else {
-                /* Nothing was due: hold it out of the index until the pass ends. */
+                /* Still due after the 80-field cap, or nothing was due (the index estimate was early). Hold it out of
+                 * the index until the pass ends, so the other due hashes in this DB get a turn first. */
                 if (held_count == held_cap) {
                     held_cap = held_cap ? held_cap * 2 : 8;
                     held = zrealloc(held, held_cap * sizeof(sds));
