@@ -101,6 +101,7 @@ typedef int (*listpackValidateEntryCB)(unsigned char *p, unsigned int head_count
 int lpIsMetadata(unsigned char *p);
 unsigned char *lpGetMetadata(unsigned char *lp, unsigned char *p);
 unsigned char *lpStart(unsigned char *lp);
+unsigned char *lpGetLeadingMetadata(unsigned char *lp, int k);
 int lpValidateIntegrity(unsigned char *lp, size_t size, listpackValidateEntryCB entry_cb, void *cb_userdata, int allow_metadata);
 unsigned char *lpValidateFirst(unsigned char *lp);
 int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes);
