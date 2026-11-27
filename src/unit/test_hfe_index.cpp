@@ -26,10 +26,12 @@ class HfeIndexTest : public ::testing::Test {
     serverDb *db;
     robj *objs[4];
     int nobjs;
+    int saved_debug_assert;
 
     void SetUp() override {
         saved_entries = server.hash_max_listpack_entries;
         saved_value = server.hash_max_listpack_value;
+        saved_debug_assert = server.enable_debug_assert;
         server.hash_max_listpack_entries = 128;
         server.hash_max_listpack_value = 64;
         db = createDatabase(0);
@@ -56,6 +58,7 @@ class HfeIndexTest : public ::testing::Test {
         zfree(db);
         server.hash_max_listpack_entries = saved_entries;
         server.hash_max_listpack_value = saved_value;
+        server.enable_debug_assert = saved_debug_assert;
     }
 
     /* Creates a hash named key with one non-volatile field "p" and one
@@ -66,6 +69,21 @@ class HfeIndexTest : public ::testing::Test {
         bool expired = false;
         hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
         hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + HFE_IDX_TTL, HASH_SET_COPY, &expired);
+        if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+        o = objectSetKeyAndExpire(o, sdsnew(key), EXPIRY_NONE);
+        objs[nobjs++] = o;
+        return o;
+    }
+
+    /* Creates a hash named key with the non-volatile field "p" and, when t is not 0, the volatile fields
+     * "f1" at t + 100000 and "f2" at t + 200000. The hashtable form converts the listpack after the fields
+     * are set. The hash is not indexed. */
+    robj *newAnchoredHash(const char *key, long long t, bool as_hashtable) {
+        robj *o = createHashObject();
+        bool expired = false;
+        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_COPY, &expired);
+        hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 200000, HASH_SET_COPY, &expired);
         if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
         o = objectSetKeyAndExpire(o, sdsnew(key), EXPIRY_NONE);
         objs[nobjs++] = o;
@@ -624,4 +642,218 @@ TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
 
     /* Drop the extra reference. The keyspace no longer holds o. */
     decrRefCount(o);
+}
+
+/* Scenario 11, RAX shrink: a hashtable hash with 150 volatile fields has a RAX
+ * field vset of two buckets, and the index cache is the first bucket end. Removing
+ * the 50 far fields leaves one bucket, so the vset estimate becomes the exact
+ * minimum of the near fields. The track after the removal must move the entry
+ * to that minimum. The expiries are not aligned to the bucket end. */
+TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
+    /* Anchor the expiries to a multiple of 8192 ms (VOLATILESET_BUCKET_INTERVAL_MAX,
+     * src/vset.c:723), so the bucket layout does not depend on the wall clock.
+     * The base stays in the future. The +7 and +3 offsets keep the expiries off
+     * the bucket ends, as the layout requires. */
+    const long long BUCKET_MAX = 1LL << 13;
+    long long now = (mstime() & ~(BUCKET_MAX - 1LL)) + (1LL << 20);
+    bool expired = false;
+    char name[32];
+    robj *o = createHashObject();
+    for (int i = 0; i < 100; i++) {
+        snprintf(name, sizeof(name), "n%d", i);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 100000 + i * 13 + 7, HASH_SET_COPY, &expired);
+    }
+    for (int i = 0; i < 50; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 900000 + i * 17 + 3, HASH_SET_COPY, &expired);
+    }
+    if (objectGetEncoding(o) != OBJ_ENCODING_HASHTABLE) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+    o = objectSetKeyAndExpire(o, sdsnew("h1"), EXPIRY_NONE);
+    objs[nobjs++] = o;
+
+    dbIndexTrack(db, o);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    long long bucket_end = hashTypeGetTrackedExpiry(o);
+    long long minimum = now + 100007;
+    /* Precondition: the tracked bucket ends after the minimum, so the shrink
+     * has to move the tracked expiry earlier for the test to pass. */
+    ASSERT_LT(minimum, bucket_end);
+    expectCheckOk();
+
+    for (int i = 0; i < 50; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        sds field = sdsnew(name);
+        EXPECT_TRUE(hashTypeDelete(o, field));
+        sdsfree(field);
+    }
+    dbIndexTrack(db, o);
+
+    EXPECT_EQ(hashTypeGetEarliestExpiry(o), minimum);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), minimum);
+    EXPECT_LT(minimum, bucket_end);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
+}
+
+/* The cases below call dbUpdateObjectWithVolatileItemsTracking directly, the way a command site does, and read
+ * the exact cache. DEBUG HFE-INDEX-CHECK only compares cache <= estimate, so it cannot see a cache moved to a
+ * value no field has, or added at a wrong value. The helper's own assert runs here (enable_debug_assert is set
+ * per test, and the fixture restores it). Expiries are anchored in the future. */
+
+/* Path A, NONE hint: an indexed listpack whose field loses its TTL (HPERSIST-like, no expiry written) keeps
+ * the cache. The cache stays a lower bound for the remaining field at t + 200000. */
+TEST_F(HfeIndexTest, HelperPathANoneHintKeepsCacheWhenExpiryRemoved) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = newAnchoredHash("h1", t, false);
+    dbIndexTrack(db, o);
+    long long c = hashTypeGetTrackedExpiry(o);
+    ASSERT_EQ(c, t + 100000);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, VOLATILE_HINT_NONE);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Path A, NONE hint after a write that does not touch the minimum: the cache is unchanged. */
+TEST_F(HfeIndexTest, HelperPathANoneHintKeepsCacheOnNoopWrite) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = newAnchoredHash("h1", t, false);
+    dbIndexTrack(db, o);
+    long long c = hashTypeGetTrackedExpiry(o);
+    ASSERT_EQ(c, t + 100000);
+
+    bool expired = false;
+    hashTypeSet(o, sdsnew("p"), sdsnew("v9"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, VOLATILE_HINT_NONE);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
+}
+
+/* Path A, later hint: a TTL written later than the cache does not move it. */
+TEST_F(HfeIndexTest, HelperPathALaterHintKeepsCache) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = newAnchoredHash("h1", t, false);
+    dbIndexTrack(db, o);
+    long long c = hashTypeGetTrackedExpiry(o);
+    ASSERT_EQ(c, t + 100000);
+
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 300000, HASH_SET_COPY, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, t + 300000);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
+}
+
+/* Path A, earlier hint: a TTL written earlier than the cache moves the entry to the hint exactly. */
+TEST_F(HfeIndexTest, HelperPathAEarlierHintMovesCacheToHint) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = newAnchoredHash("h1", t, false);
+    dbIndexTrack(db, o);
+    long long c = hashTypeGetTrackedExpiry(o);
+    ASSERT_EQ(c, t + 100000);
+
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_COPY, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, t + 50000);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 50000);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Path C: a plain listpack (no volatile fields, not indexed) gets its first TTL from the command. The hint is
+ * the exact minimum, so the entry is added at the hint, not at a scan result. */
+TEST_F(HfeIndexTest, HelperPathCTransitionAddsAtHint) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = createHashObject();
+    bool expired = false;
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    o = objectSetKeyAndExpire(o, sdsnew("h1"), EXPIRY_NONE);
+    objs[nobjs++] = o;
+    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_COPY, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, false, VOLATILE_TRACKED_NOT_INDEXED, t + 100000);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Path B: a hash that had volatile fields and is not indexed (popped or held) must be found by the scan, not
+ * by the hint. The hint here is later than the true minimum, and NONE must scan too. */
+TEST_F(HfeIndexTest, HelperPathBNotIndexedWithVolatileScans) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = newAnchoredHash("h1", t, false);
+    dbIndexTrack(db, o);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+
+    dbIndexUntrack(db, o);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, VOLATILE_TRACKED_NOT_INDEXED, t + 200000);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
+
+    dbIndexUntrack(db, o);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, VOLATILE_TRACKED_NOT_INDEXED, VOLATILE_HINT_NONE);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
+}
+
+/* Path D, UNKNOWN hint on an indexed listpack: the scan runs, so a TTL set earlier moves the cache. */
+TEST_F(HfeIndexTest, HelperPathDUnknownHintScans) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = newAnchoredHash("h1", t, false);
+    dbIndexTrack(db, o);
+    long long c = hashTypeGetTrackedExpiry(o);
+    ASSERT_EQ(c, t + 100000);
+
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_COPY, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, VOLATILE_HINT_UNKNOWN);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 50000);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
+}
+
+/* Path D, hashtable: the cache is the earliest-expiry estimate after an expiry hint and after NONE. */
+TEST_F(HfeIndexTest, HelperPathDHashtableCacheIsEstimate) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = newAnchoredHash("h1", t, true);
+    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
+    dbIndexTrack(db, o);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), hashTypeGetEarliestExpiry(o));
+    expectCheckOk();
+
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_COPY, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, hashTypeGetTrackedExpiry(o), t + 50000);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), hashTypeGetEarliestExpiry(o));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
+
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, hashTypeGetTrackedExpiry(o), VOLATILE_HINT_NONE);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), hashTypeGetEarliestExpiry(o));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    expectCheckOk();
 }

@@ -181,15 +181,60 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
     return o;
 }
 
-/* For hash keys, updates the tracking after a write that may have changed whether the hash has volatile fields.
+static long long dbIndexGetExpiry(const void *entry);
+
+/* True when 'cache' is an allowed tracked expiry for the hash: not later than its earliest-expiry estimate. */
+bool hfeIndexCacheAllowed(robj *o, long long cache) {
+    return cache <= hashTypeGetEarliestExpiry(o);
+}
+
+/* For hash keys, updates the tracking after a write to a hash that had or has volatile fields.
  * 'had_volatile' and 'tracked_before' are read by the caller before the write, since a listpack loses its cache
- * together with its header when the last volatile field goes. Does nothing when there is no transition. */
-void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o, bool had_volatile, long long tracked_before) {
+ * together with its header when the last volatile field goes. A transition adds or removes the hash. A hash that
+ * had and still has volatile fields may need to move earlier: a TTL set earlier, an insert split, or a RAX shrink
+ * after a removal can all lower the bound.
+ *
+ * 'hint' tells what the command wrote, so a listpack needs no scan to find the earliest expiry (it is a full
+ * iteration): an expiry (>= 0) is the smallest one written to a field of this hash, VOLATILE_HINT_NONE means no
+ * expiry was written, VOLATILE_HINT_UNKNOWN means the caller cannot tell.
+ *  A. indexed listpack, expiry hint: move to the hint when it is earlier than the cache. Removing or raising an
+ *     expiry keeps the cache, which stays a lower bound. A NONE hint does nothing.
+ *  B. not indexed but had volatile fields (popped or held hash): scan.
+ *  C. transition on a listpack with an expiry hint: every volatile field was written by this command, so the hint
+ *     is the exact minimum. Add at the hint.
+ *  D. anything else (hashtable, UNKNOWN, a transition with NONE): scan. For a hashtable the estimate may be below
+ *     the real minimum, so a written hint could disagree with what DEBUG HFE-INDEX-CHECK compares it with. */
+void dbUpdateObjectWithVolatileItemsTracking(serverDb *db,
+                                             robj *o,
+                                             bool had_volatile,
+                                             long long tracked_before,
+                                             long long hint) {
     if (objectGetType(o) != OBJ_HASH) return;
     bool has_volatile = hashTypeHasVolatileFields(o);
-    if (has_volatile && !had_volatile) {
-        dbIndexTrack(db, o);
-    } else if (!has_volatile && had_volatile) {
+    if (has_volatile) {
+        bool listpack = objectGetEncoding(o) != OBJ_ENCODING_HASHTABLE;
+        bool has_expiry_hint = hint >= 0;
+        long long cache = hashTypeGetTrackedExpiry(o);
+        if (cache != VOLATILE_TRACKED_NOT_INDEXED) {
+            if (listpack && has_expiry_hint) {
+                if (hint < cache) {
+                    hashTypeSetTrackedExpiry(o, hint);
+                    bool updated = vsetUpdateEntry(&db->volatile_items_by_expiry, dbIndexGetExpiry, dbIndexTag(o),
+                                                   dbIndexTag(o), cache, hint);
+                    serverAssert(updated);
+                }
+            } else if (!(listpack && hint == VOLATILE_HINT_NONE)) {
+                dbIndexTrack(db, o);
+            }
+        } else if (!had_volatile && listpack && has_expiry_hint) {
+            dbIndexTrackAt(db, o, hint);
+        } else {
+            dbIndexTrack(db, o);
+        }
+        /* After every path, so that each call site is checked in the tests. */
+        if (hashTypeGetTrackedExpiry(o) != VOLATILE_TRACKED_NOT_INDEXED)
+            debugServerAssert(hfeIndexCacheAllowed(o, hashTypeGetTrackedExpiry(o)));
+    } else if (had_volatile) {
         bool removed = dbIndexUntrackAt(db, o, tracked_before);
         serverAssert(removed);
     }
@@ -2243,6 +2288,9 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
         if (!hashTypeHasVolatileFields(o)) {
             bool removed = dbIndexUntrackAt(db, o, tracked_before);
             serverAssert(removed);
+        } else if (hashTypeGetTrackedExpiry(o) != VOLATILE_TRACKED_NOT_INDEXED) {
+            /* The RAX shrink in vsetRemoveExpired() can lower the bound of the remaining fields. */
+            dbIndexTrack(db, o);
         }
 
         /* Check if key is now empty after removing expired fields */
