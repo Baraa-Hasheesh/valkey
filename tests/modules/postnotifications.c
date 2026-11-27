@@ -145,6 +145,54 @@ static int KeySpace_LazyExpireInsidePostNotificationJob(ValkeyModuleCtx *ctx, in
     return VALKEYMODULE_OK;
 }
 
+static void KeySpace_PostNotificationDelKey(ValkeyModuleCtx *ctx, void *pd) {
+    ValkeyModuleCallReply* rep = ValkeyModule_Call(ctx, "del", "!s", pd);
+    ValkeyModule_FreeCallReply(rep);
+}
+
+static void KeySpace_PostNotificationReplaceKey(ValkeyModuleCtx *ctx, void *pd) {
+    ValkeyModuleCallReply* rep = ValkeyModule_Call(ctx, "set", "!sc", pd, "replaced");
+    ValkeyModule_FreeCallReply(rep);
+}
+
+static void KeySpace_PostNotificationReplaceKeyRaw(ValkeyModuleCtx *ctx, void *pd) {
+    /* Format "c" passes a C string, so a long value is stored as a raw string. SET then swaps
+     * the value inside the existing robj, which changes the key type in place. */
+    char big[200];
+    memset(big, 'x', 199);
+    big[199] = '\0';
+    ValkeyModuleCallReply* rep = ValkeyModule_Call(ctx, "set", "!sc", pd, big);
+    ValkeyModule_FreeCallReply(rep);
+}
+
+/* On hexpired for a "hexpired_del_", "hexpired_set_" or "hexpired_raw_" key, add a post
+ * notification job that deletes the key, or replaces it with a string, while the hash fields
+ * are being reclaimed. */
+static int KeySpace_NotificationHashFieldExpired(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key){
+    VALKEYMODULE_NOT_USED(type);
+
+    if (strcmp(event, "hexpired") != 0) {
+        return VALKEYMODULE_OK;
+    }
+
+    const char *key_str = ValkeyModule_StringPtrLen(key, NULL);
+    ValkeyModulePostNotificationJobFunc job;
+    if (strncmp(key_str, "hexpired_del_", 13) == 0) {
+        job = KeySpace_PostNotificationDelKey;
+    } else if (strncmp(key_str, "hexpired_set_", 13) == 0) {
+        job = KeySpace_PostNotificationReplaceKey;
+    } else if (strncmp(key_str, "hexpired_raw_", 13) == 0) {
+        job = KeySpace_PostNotificationReplaceKeyRaw;
+    } else {
+        return VALKEYMODULE_OK;
+    }
+
+    ValkeyModuleString *new_key = ValkeyModule_CreateStringFromString(NULL, key);
+    int res = ValkeyModule_AddPostNotificationJob(ctx, job, new_key, KeySpace_PostNotificationStringFreePD);
+    if (res == VALKEYMODULE_ERR) KeySpace_PostNotificationStringFreePD(new_key);
+    return VALKEYMODULE_OK;
+}
+
 static int KeySpace_NestedNotification(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key){
     VALKEYMODULE_NOT_USED(ctx);
     VALKEYMODULE_NOT_USED(type);
@@ -285,6 +333,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     }
 
     if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_EVICTED, KeySpace_NotificationEvicted) != VALKEYMODULE_OK){
+        return VALKEYMODULE_ERR;
+    }
+
+    if(ValkeyModule_SubscribeToKeyspaceEvents(ctx, VALKEYMODULE_NOTIFY_EXPIRED, KeySpace_NotificationHashFieldExpired) != VALKEYMODULE_OK){
         return VALKEYMODULE_ERR;
     }
 

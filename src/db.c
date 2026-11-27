@@ -2189,11 +2189,16 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
         signalModifiedKey(NULL, db, keyobj);
         exitExecutionUnit();
         postExecutionUnitOperations();
+        /* A post job may have deleted the key, which frees o, or replaced its value, which may
+         * change its type in place. Look the key up by name while keyobj still holds it. Compare
+         * the pointers first, and read o only when it is still the live hash of this key. */
+        robj *cur = dbFindWithDictIndex(db, objectGetVal(keyobj), didx);
         decrRefCount(keyobj);
 
         total_expired += expired;
         max_entries -= expired;
-        if (deleteKey) break; /* Stop if key was deleted */
+        /* Stop if key was deleted by this batch, or replaced by a post job. */
+        if (deleteKey || cur != o || objectGetType(cur) != OBJ_HASH) break;
     }
     return total_expired;
 }
