@@ -1105,10 +1105,138 @@ TEST_F(ListpackTest, listpackLeadingMetadataHeader) {
     ASSERT_EQ(lpGetMetadataValue(lpStart(lp)), 2);
     ASSERT_EQ(lpLength(lp), 4u);
 
-    /* A second leading tagged entry is corruption. */
+    /* A second leading tagged entry (the volatile-count header of a hash
+     * with an expiry-tracking entry) is valid; a third one is corruption. */
     lpEncodeIntegerGetType(7, intenc, &enclen);
-    lp = lpInsertMetadata(lp, intenc, enclen, lpStart(lp), LP_AFTER, NULL);
+    lp = lpInsertMetadata(lp, intenc, enclen, lpStart(lp), LP_BEFORE, NULL);
+    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 1);
+    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 0), 0);
+    lpEncodeIntegerGetType(8, intenc, &enclen);
+    lp = lpInsertMetadata(lp, intenc, enclen, lpStart(lp), LP_BEFORE, NULL);
     ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 0);
+    lpFree(lp);
+}
+
+/* Builds f1,v1(+meta),f2,v2 with two leading tagged entries: value 1 first,
+ * value 2 second. */
+static unsigned char *createListWithTwoLeadingHeaders(void) {
+    unsigned char *lp = createListWithMetadata();
+    unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
+    uint64_t enclen;
+    /* Insert before the current first entry each time, so the newest header
+     * is at lpStart and the older one follows it. */
+    lpEncodeIntegerGetType(2, intenc, &enclen);
+    lp = lpInsertMetadata(lp, intenc, enclen, lpFirst(lp), LP_BEFORE, NULL);
+    lpEncodeIntegerGetType(1, intenc, &enclen);
+    lp = lpInsertMetadata(lp, intenc, enclen, lpStart(lp), LP_BEFORE, NULL);
+    return lp;
+}
+
+TEST_F(ListpackTest, listpackTwoLeadingMetadataHeadersValidate) {
+    /* Two leading tagged entries are legal only when metadata is allowed. */
+    unsigned char *lp = createListWithTwoLeadingHeaders();
+    ASSERT_EQ(lpIsMetadata(lpStart(lp)), 1);
+    ASSERT_EQ(lpGetMetadataValue(lpStart(lp)), 1);
+    ASSERT_EQ(lpLength(lp), 4u);
+    verifyEntry(lpFirst(lp), (unsigned char *)"field1", 6);
+    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 1);
+    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 0), 0);
+    lpFree(lp);
+}
+
+TEST_F(ListpackTest, listpackTwoLeadingMetadataHeadersRemoveSecond) {
+    /* Removing the second header leaves the one-header layout, byte for byte. */
+    unsigned char *lp = createListWithTwoLeadingHeaders();
+    /* Measure the size of one header entry by inserting one into a plain
+     * listpack; both header values encode to the same size. */
+    unsigned char intenc_probe[LP_MAX_INT_ENCODING_LEN];
+    uint64_t enclen_probe;
+    unsigned char *probe = createListWithMetadata();
+    size_t probe_base = lpBytes(probe);
+    lpEncodeIntegerGetType(1, intenc_probe, &enclen_probe);
+    unsigned char *probe1 = lpInsertMetadata(probe, intenc_probe, enclen_probe, lpFirst(probe), LP_BEFORE, NULL);
+    size_t hdr_size = lpBytes(probe1) - probe_base;
+    lpFree(probe1);
+    unsigned char *second = lpStart(lp) + hdr_size;
+    ASSERT_EQ(lpIsMetadata(second), 1);
+    ASSERT_EQ(lpGetMetadataValue(second), 2);
+    lp = lpRemoveMetadata(lp, second);
+    ASSERT_EQ(lpLength(lp), 4u);
+    ASSERT_EQ(lpGetMetadataValue(lpStart(lp)), 1);
+    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 1);
+
+    unsigned char *one = createListWithMetadata();
+    unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
+    uint64_t enclen;
+    lpEncodeIntegerGetType(1, intenc, &enclen);
+    one = lpInsertMetadata(one, intenc, enclen, lpFirst(one), LP_BEFORE, NULL);
+    ASSERT_EQ(lpBytes(one), lpBytes(lp));
+    ASSERT_EQ(memcmp(one, lp, lpBytes(one)), 0);
+    lpFree(one);
+    lpFree(lp);
+}
+
+TEST_F(ListpackTest, listpackTwoLeadingMetadataHeadersSeekFind) {
+    /* Logical seek and find skip both headers. */
+    unsigned char *lp = createListWithTwoLeadingHeaders();
+    verifyEntry(lpSeek(lp, 0), (unsigned char *)"field1", 6);
+    verifyEntry(lpSeek(lp, 1), (unsigned char *)"value1", 6);
+    verifyEntry(lpSeek(lp, 2), (unsigned char *)"field2", 6);
+    verifyEntry(lpSeek(lp, -1), (unsigned char *)"value2", 6);
+    verifyEntry(lpFind(lp, lpFirst(lp), (unsigned char *)"field2", 6, 0), (unsigned char *)"field2", 6);
+    verifyEntry(lpFind(lp, lpFirst(lp), (unsigned char *)"value2", 6, 0), (unsigned char *)"value2", 6);
+    lpFree(lp);
+}
+
+TEST_F(ListpackTest, listpackGetLeadingMetadata) {
+    /* k-th leading header lookup for k = 0 and 1. */
+    unsigned char *lp = createListWithTwoLeadingHeaders();
+    unsigned char *p0 = lpGetLeadingMetadata(lp, 0);
+    unsigned char *p1 = lpGetLeadingMetadata(lp, 1);
+    ASSERT_EQ(p0, lpStart(lp));
+    ASSERT_EQ(lpGetMetadataValue(p0), 1);
+    ASSERT_EQ(p1, lpSkip(lpStart(lp)));
+    ASSERT_EQ(lpGetMetadataValue(p1), 2);
+
+    /* Removing the second header leaves k = 1 with no entry, and k = 0 still
+     * finds the count header. */
+    lp = lpRemoveMetadata(lp, p1);
+    ASSERT_EQ(lpGetLeadingMetadata(lp, 0), lpStart(lp));
+    ASSERT_EQ(lpGetMetadataValue(lpGetLeadingMetadata(lp, 0)), 1);
+    ASSERT_TRUE(lpGetLeadingMetadata(lp, 1) == nullptr);
+    lpFree(lp);
+
+    /* One header: k = 0 is the header, k = 1 is the first real element, so NULL. */
+    lp = createListWithMetadata();
+    unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
+    uint64_t enclen;
+    lpEncodeIntegerGetType(1, intenc, &enclen);
+    lp = lpInsertMetadata(lp, intenc, enclen, lpFirst(lp), LP_BEFORE, NULL);
+    ASSERT_EQ(lpGetLeadingMetadata(lp, 0), lpStart(lp));
+    ASSERT_EQ(lpGetMetadataValue(lpGetLeadingMetadata(lp, 0)), 1);
+    ASSERT_TRUE(lpGetLeadingMetadata(lp, 1) == nullptr);
+    lpFree(lp);
+
+    /* No leading header: a plain list, and a list with only trailing metadata
+     * (createListWithMetadata before the header is added). k = 0 must not
+     * return the trailing tag. */
+    lp = createList();
+    ASSERT_TRUE(lpGetLeadingMetadata(lp, 0) == nullptr);
+    ASSERT_TRUE(lpGetLeadingMetadata(lp, 1) == nullptr);
+    lpFree(lp);
+
+    lp = createListWithMetadata();
+    ASSERT_TRUE(lpGetLeadingMetadata(lp, 0) == nullptr);
+    ASSERT_TRUE(lpGetLeadingMetadata(lp, 1) == nullptr);
+    lpFree(lp);
+}
+
+/* k = 2 is past the two leading headers the helper supports. It must return
+ * NULL, not assert. This is a separate test so a crash here does not hide
+ * the results of listpackGetLeadingMetadata. */
+TEST_F(ListpackTest, listpackGetLeadingMetadataPastSecond) {
+    unsigned char *lp = createListWithTwoLeadingHeaders();
+    ASSERT_TRUE(lpGetLeadingMetadata(lp, 2) == nullptr);
     lpFree(lp);
 }
 
@@ -1124,6 +1252,31 @@ TEST_F(ListpackTest, listpackLeadingMetadataDeletion) {
     lp = lpRemoveMetadata(lp, lpStart(lp));
     ASSERT_EQ(lpIsMetadata(lpStart(lp)), 0);
     ASSERT_EQ(lpLength(lp), 4u);
+    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 1);
+    lpFree(lp);
+}
+
+TEST_F(ListpackTest, listpackTwoLeadingMetadataHeadersAppendDelete) {
+    /* Appending and deleting real entries next to the headers keeps both
+     * headers at the front. */
+    unsigned char *lp = createListWithTwoLeadingHeaders();
+    lp = lpAppend(lp, (unsigned char *)"field3", 6);
+    lp = lpAppend(lp, (unsigned char *)"value3", 6);
+    ASSERT_EQ(lpLength(lp), 6u);
+    ASSERT_EQ(lpGetMetadataValue(lpStart(lp)), 1);
+    ASSERT_EQ(lpGetMetadataValue(lpSkip(lpStart(lp))), 2);
+    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 1);
+
+    /* Delete the pair field3/value3 so the element count returns to 4. */
+    unsigned char *p = lpFind(lp, lpFirst(lp), (unsigned char *)"field3", 6, 0);
+    ASSERT_TRUE(p != nullptr);
+    lp = lpDelete(lp, p, NULL);
+    p = lpFind(lp, lpFirst(lp), (unsigned char *)"value3", 6, 0);
+    ASSERT_TRUE(p != nullptr);
+    lp = lpDelete(lp, p, NULL);
+    ASSERT_EQ(lpLength(lp), 4u);
+    ASSERT_EQ(lpGetMetadataValue(lpStart(lp)), 1);
+    ASSERT_EQ(lpGetMetadataValue(lpSkip(lpStart(lp))), 2);
     ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 1);
     lpFree(lp);
 }
