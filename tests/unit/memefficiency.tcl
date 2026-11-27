@@ -911,6 +911,48 @@ run_solo {defrag} {
             assert_equal OK [r debug hfe-index-check]
         }
 
+        # Hashtable-encoded hashes with one volatile field each. Each one owns
+        # a tracked-expiry block, which the defrag must move with its hash.
+        test "Active Defrag HFE index buckets: hashtable hashes with volatile fields keep their entries: $type" {
+            r flushall
+            set old_limit [lindex [r config get hash-max-listpack-entries] 1]
+            r config set hash-max-listpack-entries 0
+            set rd [valkey_deferring_client]
+            hfe_index_defrag_fill $rd $n
+            # The hashes are hashtable-encoded now, so the listpack limit can go
+            # back before any assertion can fail and leak it to later tests.
+            r config set hash-max-listpack-entries $old_limit
+            hfe_index_defrag_delete_half $rd $n
+            $rd close
+            assert_equal hashtable [r object encoding hidx1]
+
+            r config resetstat
+            r config set active-defrag-ignore-bytes 100kb
+            r config set active-defrag-cycle-min 40
+            r config set active-defrag-cycle-max 60
+            r config set activedefrag yes
+            wait_for_condition 100 50 {
+                [s active_defrag_running] == 1 || [s active_defrag_hits] > 0
+            } else {
+                fail "active defrag did not start"
+            }
+            wait_for_condition 1000 50 {
+                [hfe_index_defrag_visits] > 0
+            } else {
+                fail "index defrag stage did not visit the index"
+            }
+            r config set activedefrag no
+            wait_for_condition 1000 50 {
+                [s active_defrag_running] == 0
+            } else {
+                fail "active defrag cycle did not stop"
+            }
+
+            assert_equal OK [r debug hfe-index-check]
+            assert_equal hashtable [r object encoding hidx1]
+            assert_morethan [r httl hidx1 FIELDS 1 f] 0
+        }
+
         test "Active Defrag HFE index buckets: activedefrag no never runs the stage: $type" {
             r flushall
             r config set activedefrag no

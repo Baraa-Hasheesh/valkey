@@ -64,25 +64,36 @@ static mstime_t entryGetExpiryVsetFunc(const void *e) {
  * Hash type Expiry API
  *----------------------------------------------------------------------------*/
 
+/* Heap block pointed to by the hashtable metadata of a hash with volatile
+ * fields. It exists if and only if the hash has a vset. The metadata itself is
+ * one pointer, NULL while the hash has no volatile fields. */
+typedef struct hashVolatileBlock {
+    vset set;
+    long long tracked;
+} hashVolatileBlock;
+
+static inline hashVolatileBlock **hashTypeVolatileBlockRef(robj *o) {
+    return (hashVolatileBlock **)hashtableMetadata(objectGetVal(o));
+}
+
+static inline hashVolatileBlock *hashTypeGetVolatileBlock(robj *o) {
+    return *hashTypeVolatileBlockRef(o);
+}
+
 static vset *hashTypeGetVolatileSet(robj *o) {
     serverAssert(objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE);
-    vset *set = (vset *)hashtableMetadata(objectGetVal(o));
-    return vsetIsValid(set) ? set : NULL;
+    hashVolatileBlock *b = hashTypeGetVolatileBlock(o);
+    return (b && vsetIsValid(&b->set)) ? &b->set : NULL;
 }
 
 /* Tracked-expiry cache of a hash: the earliest field expiry at the last add or
  * move-earlier, which is the value the hash is filed under in the per-DB index.
  * VOLATILE_TRACKED_NOT_INDEXED means "not in the index".
  *
- * Hashtable encoding: a long long next to the field vset in the hashtable
- * metadata. Listpack encoding: the second leading tagged entry, written with the
+ * Hashtable encoding: a long long next to the field vset in the heap block
+ * the hashtable metadata points to. Listpack encoding: the second leading tagged entry, written with the
  * fixed 64-bit integer form so that an update never changes the listpack size
  * or moves it (lpEncodeIntegerGetType() would pick the smallest encoding). */
-typedef struct hashHtMetadata {
-    vset set;
-    long long tracked;
-} hashHtMetadata;
-
 static void hashTypeEncodeTracked(long long value, unsigned char *intenc) {
     uint64_t uv = (uint64_t)value;
     intenc[0] = LP_ENCODING_64BIT_INT;
@@ -96,8 +107,8 @@ long long hashTypeGetTrackedExpiry(robj *o) {
         return p ? lpGetMetadataValue(p) : VOLATILE_TRACKED_NOT_INDEXED;
     }
     serverAssert(objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE);
-    hashHtMetadata *m = (hashHtMetadata *)hashtableMetadata(objectGetVal(o));
-    return vsetIsValid(&m->set) ? m->tracked : VOLATILE_TRACKED_NOT_INDEXED;
+    hashVolatileBlock *m = hashTypeGetVolatileBlock(o);
+    return (m && vsetIsValid(&m->set)) ? m->tracked : VOLATILE_TRACKED_NOT_INDEXED;
 }
 
 /* The hash must have a cache: a hashtable vset or a listpack volatile header.
@@ -115,8 +126,8 @@ void hashTypeSetTrackedExpiry(robj *o, long long expiry) {
         return;
     }
     serverAssert(objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE);
-    hashHtMetadata *m = (hashHtMetadata *)hashtableMetadata(objectGetVal(o));
-    serverAssert(vsetIsValid(&m->set));
+    hashVolatileBlock *m = hashTypeGetVolatileBlock(o);
+    serverAssert(m && vsetIsValid(&m->set));
     m->tracked = expiry;
 }
 
@@ -243,19 +254,25 @@ static inline void hashTypeIgnoreTTL(robj *o, bool ignore, bool *oldstate) {
 
 static vset *hashTypeGetOrcreateVolatileSet(robj *o) {
     serverAssert(objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE);
-    vset *set = (vset *)hashtableMetadata(objectGetVal(o));
-    if (!vsetIsValid(set)) {
-        vsetInit(set);
-        ((hashHtMetadata *)set)->tracked = VOLATILE_TRACKED_NOT_INDEXED;
+    hashVolatileBlock *b = hashTypeGetVolatileBlock(o);
+    if (!b) {
+        b = zmalloc(sizeof(*b));
+        vsetInit(&b->set);
+        b->tracked = VOLATILE_TRACKED_NOT_INDEXED;
+        *hashTypeVolatileBlockRef(o) = b;
         /* serves mainly for optimization. Use type which supports access function only when needed. */
         hashTypeIgnoreTTL(o, false, NULL);
     }
-    return set;
+    return &b->set;
 }
 
 void hashTypeFreeVolatileSet(robj *o) {
-    vset *set = (vset *)hashtableMetadata(objectGetVal(o));
-    if (vsetIsValid(set)) vsetRelease(set);
+    hashVolatileBlock *b = hashTypeGetVolatileBlock(o);
+    if (b) {
+        if (vsetIsValid(&b->set)) vsetRelease(&b->set);
+        zfree(b);
+        *hashTypeVolatileBlockRef(o) = NULL;
+    }
     /* serves mainly for optimization. by changing the hashtable type we can avoid extra function call in hashtable access */
     hashTypeIgnoreTTL(o, true, NULL);
 }
@@ -1162,8 +1179,6 @@ void hashTypeConvertListpack(robj *o, int enc) {
             /* Write the carried tracked value after the registration pass:
              * creating the vset there wrote the sentinel. */
             hashTypeSetTrackedExpiry(o, tracked);
-        } else {
-            ((hashHtMetadata *)hashtableMetadata(ht))->tracked = VOLATILE_TRACKED_NOT_INDEXED;
         }
 
         /* Restore the scope we were called in. By now the object is hashtable
@@ -3313,6 +3328,12 @@ size_t hashTypeScanDefrag(robj *ob, size_t cursor, void *(*defragAllocfn)(void *
         /* defrag the hashtable struct and tables */
         hashtable *new_hashtable = hashtableDefragTables(ht, defragAllocfn);
         if (new_hashtable) objectSetVal(ob, new_hashtable);
+        /* defrag the volatile block, before the vset stage uses it */
+        hashVolatileBlock **ref = hashTypeVolatileBlockRef(ob);
+        if (*ref) {
+            hashVolatileBlock *newblock = activeDefragAlloc(*ref);
+            if (newblock) *ref = newblock;
+        }
         vset_cursor = &volaSetIter;
         vset_cursor->cursor = 0;
         vset_cursor->is_vsetDefrag = false;

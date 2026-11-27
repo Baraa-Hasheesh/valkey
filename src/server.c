@@ -756,8 +756,9 @@ void hashHashtableTypeDestructor(void *entry) {
 }
 
 size_t hashHashtableTypeMetadataSize(void) {
-    /* vset first, then the tracked-expiry cache (see hashHtMetadata in t_hash.c). */
-    return sizeof(vset) + sizeof(long long);
+    /* One pointer to the volatile block (vset and tracked-expiry cache, see
+     * hashVolatileBlock in t_hash.c), NULL while the hash has no volatile fields. */
+    return sizeof(void *);
 }
 
 extern bool hashHashtableTypeValidate(hashtable *ht, void *entry);

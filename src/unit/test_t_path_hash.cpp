@@ -79,9 +79,11 @@ static void makeVolatileHashtable(robj **out) {
     *out = o;
 }
 
-TEST_F(HashTrackedExpiry, HashtableMetadataSizeAddsTrackedValue) {
-    EXPECT_EQ(hashHashtableTypeMetadataSize(), sizeof(vset) + sizeof(long long));
-    EXPECT_EQ(hashWithVolatileItemsHashtableType.getMetadataSize(), sizeof(vset) + sizeof(long long));
+/* The hashtable metadata holds one pointer to the tracked-expiry block, which
+ * exists only while the hash has a vset. Every hashtable hash pays this size. */
+TEST_F(HashTrackedExpiry, HashtableMetadataIsOnePointer) {
+    EXPECT_EQ(hashHashtableTypeMetadataSize(), sizeof(void *));
+    EXPECT_EQ(hashWithVolatileItemsHashtableType.getMetadataSize(), sizeof(void *));
 }
 
 TEST_F(HashTrackedExpiry, HashtableSentinelAtVsetInitAndReadBack) {
@@ -277,4 +279,103 @@ TEST_F(HashTrackedExpiry, LoadRejectsMissingTrackedEntry) {
     lp = lpInsertMetadata(lp, intenc, (uint32_t)enclen, lpStart(lp), LP_BEFORE, NULL);
     EXPECT_EQ(lpValidateIntegrityAndDups(lp, lpBytes(lp), 1, 1), 0);
     lpFree(lp);
+}
+
+/* Tracked-expiry block lifecycle (task t1-hash-block). The metadata of a
+ * hashtable hash is one pointer to the block. The block exists only while the
+ * hash has a vset, so the pointer must be NULL otherwise. The pointer is read
+ * directly from the hashtable metadata, since the block type is private to
+ * t_hash.c. */
+static void *volatileBlockOf(robj *o) {
+    return *(void **)hashtableMetadata((hashtable *)objectGetVal(o));
+}
+
+/* Builds a hashtable-encoded hash with fields and no field TTL. */
+static void makeNoTTLHashtable(robj **out) {
+    robj *o = createHashObject();
+    bool expired = false;
+    hashTypeSet(o, sdsnew("p1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("p2"), sdsnew("v2"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
+    hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
+    *out = o;
+}
+
+TEST_F(HashTrackedExpiry, BlockAbsentWithoutVolatileFields) {
+    robj *o = NULL;
+    makeNoTTLHashtable(&o);
+    EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    EXPECT_EQ(hashtableGetType((hashtable *)objectGetVal(o)), &hashHashtableType);
+    decrRefCount(o);
+}
+
+TEST_F(HashTrackedExpiry, BlockCreatedByFirstVolatileField) {
+    robj *o = NULL;
+    makeNoTTLHashtable(&o);
+    EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_COPY, &expired);
+    EXPECT_NE(volatileBlockOf(o), (void *)NULL);
+    EXPECT_EQ(hashtableGetType((hashtable *)objectGetVal(o)), &hashWithVolatileItemsHashtableType);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    decrRefCount(o);
+}
+
+TEST_F(HashTrackedExpiry, BlockFreedWhenLastVolatileFieldDeleted) {
+    robj *o = NULL;
+    makeVolatileHashtable(&o);
+    EXPECT_NE(volatileBlockOf(o), (void *)NULL);
+    EXPECT_EQ(hashTypeDelete(o, sdsnew("f1")), true);
+    EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
+    EXPECT_EQ(hashtableGetType((hashtable *)objectGetVal(o)), &hashHashtableType);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    decrRefCount(o);
+}
+
+TEST_F(HashTrackedExpiry, BlockFreedWhenLastVolatileFieldPersisted) {
+    robj *o = NULL;
+    makeVolatileHashtable(&o);
+    EXPECT_NE(volatileBlockOf(o), (void *)NULL);
+    bool expired = false;
+    /* Setting the field again with no TTL is the update path that drops its TTL. */
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    EXPECT_FALSE(hashTypeHasVolatileFields(o));
+    EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
+    EXPECT_EQ(hashtableGetType((hashtable *)objectGetVal(o)), &hashHashtableType);
+    decrRefCount(o);
+}
+
+TEST_F(HashTrackedExpiry, BlockGainAndLoseCyclesLeaveNoStalePointer) {
+    robj *o = NULL;
+    makeNoTTLHashtable(&o);
+    bool expired = false;
+    for (int i = 0; i < 5; i++) {
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_COPY, &expired);
+        EXPECT_NE(volatileBlockOf(o), (void *)NULL);
+        EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+        EXPECT_EQ(hashTypeDelete(o, sdsnew("f1")), true);
+        EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
+    }
+    EXPECT_EQ(hashTypeLength(o), 2u);
+    EXPECT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
+    decrRefCount(o);
+}
+
+TEST_F(HashTrackedExpiry, BlockDupGivesCopyItsOwnBlock) {
+    robj *o = NULL;
+    makeVolatileHashtable(&o);
+    void *src_block = volatileBlockOf(o);
+    ASSERT_NE(src_block, (void *)NULL);
+    robj *copy = hashTypeDup(o);
+    ASSERT_EQ(objectGetEncoding(copy), OBJ_ENCODING_HASHTABLE);
+    void *copy_block = volatileBlockOf(copy);
+    EXPECT_NE(copy_block, (void *)NULL);
+    EXPECT_NE(copy_block, src_block);
+    /* Freeing the copy must leave the source block in place. */
+    decrRefCount(copy);
+    EXPECT_EQ(volatileBlockOf(o), src_block);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    decrRefCount(o);
 }

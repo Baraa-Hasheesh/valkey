@@ -6369,3 +6369,197 @@ start_server {tags {"hashexpire external:skip"}} {
     # Restore the default listpack limit for the tests after this block.
     r config set hash-max-listpack-entries 512
 }
+
+# Tracked-expiry block of volatile hashtable hashes (task t1-hash-block).
+# Behaviour must not change: each test runs on a hashtable hash and checks the
+# HFE index. The block itself is not visible from Tcl.
+start_server {tags {"hashexpire external:skip"}} {
+    test {HFE block: hashtable hash without TTL stays out of the index} {
+        hfe_index_setup_enc r hashtable
+        for {set i 0} {$i < 200} {incr i} { r hset h f$i v$i }
+        assert_equal hashtable [r object encoding h]
+        assert_equal v5 [r hget h f5]
+        assert_equal 1 [r hdel h f5]
+        assert_equal 0 [r hexists h f5]
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE block: first TTL on a hashtable hash indexes it and the field expires} {
+        hfe_index_setup_enc r hashtable
+        r hset h a 1 b 2 c 3
+        assert_equal hashtable [r object encoding h]
+        assert_equal 1 [r hpexpire h 300 FIELDS 1 a]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        wait_for_condition 50 100 {
+            [r hexists h a] == 0
+        } else {
+            fail "field a did not expire"
+        }
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+        assert_equal 2 [r hlen h]
+    }
+
+    test {HFE block: HPERSIST of the last volatile field removes the index entry} {
+        hfe_index_setup_enc r hashtable
+        r hset h p1 1 p2 2 p3 3 f 4
+        assert_equal 1 [r hexpire h 1000 FIELDS 1 f]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_equal 1 [r hpersist h FIELDS 1 f]
+        hfe_index_ok r
+        assert_equal 0 [get_keys_with_volatile_items r]
+        assert_equal -1 [r httl h FIELDS 1 p1]
+        assert_equal hashtable [r object encoding h]
+    }
+
+    test {HFE block: reaper removes the only volatile field and keeps persistent fields} {
+        hfe_index_setup_enc r hashtable
+        r hset h p1 1 p2 2 p3 3 f 4
+        assert_equal 1 [r hpexpire h 200 FIELDS 1 f]
+        assert_equal 1 [get_keys_with_volatile_items r]
+        wait_for_condition 100 100 {
+            [get_keys_with_volatile_items r] == 0
+        } else {
+            fail "hash stayed in the index after its only volatile field expired"
+        }
+        hfe_index_ok r
+        assert_equal 3 [r hlen h]
+        assert_equal 2 [r hget h p2]
+        assert_equal -1 [r httl h FIELDS 1 p1]
+    }
+
+    test {HFE block: five gain and lose cycles on one hashtable hash keep the index valid} {
+        hfe_index_setup_enc r hashtable
+        r hset h p1 1 p2 2 p3 3
+        for {set i 0} {$i < 5} {incr i} {
+            assert_equal 1 [r hexpire h 1000 FIELDS 1 p1]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+            assert_equal 1 [r hexpire h 2000 FIELDS 1 p2]
+            hfe_index_ok r
+            assert_equal 1 [r hpersist h FIELDS 1 p1]
+            hfe_index_ok r
+            assert_equal 1 [get_keys_with_volatile_items r]
+            assert_equal 1 [r hpersist h FIELDS 1 p2]
+            hfe_index_ok r
+            assert_equal 0 [get_keys_with_volatile_items r]
+            assert_equal -1 [r httl h FIELDS 1 p1]
+        }
+        assert_equal hashtable [r object encoding h]
+    }
+
+    test {HFE block: COPY of a volatile hashtable hash gets its own index entry} {
+        hfe_index_setup_enc r hashtable
+        r hset h p1 1 p2 2 p3 3
+        assert_equal 1 [r hexpire h 1000 FIELDS 1 p1]
+        assert_equal 1 [r copy h h2]
+        assert_equal hashtable [r object encoding h2]
+        hfe_index_ok r
+        assert_equal 2 [get_keys_with_volatile_items r]
+        assert_equal 1 [r hpersist h2 FIELDS 1 p1]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_morethan [r httl h FIELDS 1 p1] 0
+    }
+
+    test {HFE block: DEBUG RELOAD of a volatile hashtable hash keeps its TTL and entry} {
+        hfe_index_setup_enc r hashtable
+        r hset h p1 1 p2 2 p3 3
+        assert_equal 1 [r hexpire h 1000 FIELDS 1 p1]
+        r debug reload
+        assert_equal hashtable [r object encoding h]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_morethan [r httl h FIELDS 1 p1] 0
+        assert_equal -1 [r httl h FIELDS 1 p2]
+    }
+
+    test {HFE block: RENAME, MOVE and SWAPDB keep the entry with the object} {
+        hfe_index_setup_enc r hashtable
+        r hset h p1 1 p2 2 p3 3
+        assert_equal 1 [r hexpire h 1000 FIELDS 1 p1]
+        r rename h h3
+        hfe_index_ok r
+        assert_morethan [r httl h3 FIELDS 1 p1] 0
+        r select 10
+        r flushdb
+        r select 9
+        assert_equal 1 [r move h3 10]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        r select 10
+        assert_morethan [r httl h3 FIELDS 1 p1] 0
+        r select 9
+        assert_equal OK [r swapdb 9 10]
+        hfe_index_ok r
+        assert_morethan [r httl h3 FIELDS 1 p1] 0
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_equal OK [r swapdb 9 10]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        r select 10
+        r flushdb
+        r select 9
+    }
+
+    r config set hash-max-listpack-entries 512
+}
+
+# Replication of a volatile hashtable hash (task t1-hash-block, scenario 10).
+# The primary is the running server (srv 0), the replica is the outer server.
+start_server {tags {"hashexpire external:skip needs:repl"}} {
+    start_server {tags {"hashexpire external:skip needs:repl"}} {
+        test {HFE block: volatile hashtable hash replicates field expiry and HPERSIST} {
+            set replica [srv -1 client]
+            r config set hash-max-listpack-entries 0
+            $replica config set hash-max-listpack-entries 0
+            r flushall
+            $replica replicaof [srv 0 host] [srv 0 port]
+            wait_for_sync $replica
+            for {set i 0} {$i < 20} {incr i} { r hset h f$i v$i }
+            wait_for_condition 50 100 {
+                [$replica hlen h] == 20
+            } else {
+                fail "replica did not receive the hash"
+            }
+            set repl [attach_to_replication_stream]
+            assert_equal 1 [r hpexpire h 300 FIELDS 1 f0]
+            assert_equal 1 [r hexpire h 1000 FIELDS 1 f1]
+            assert_equal 1 [r hpersist h FIELDS 1 f1]
+            assert_equal hashtable [r object encoding h]
+            hfe_index_ok r
+
+            wait_for_condition 50 100 {
+                [r hexists h f0] == 0
+            } else {
+                fail "field f0 did not expire on the primary"
+            }
+            wait_for_condition 50 100 {
+                [$replica hexists h f0] == 0
+            } else {
+                fail "field f0 did not expire on the replica"
+            }
+            assert_equal 19 [r hlen h]
+            assert_equal 19 [$replica hlen h]
+            assert_equal hashtable [$replica object encoding h]
+            hfe_index_ok r
+            hfe_index_ok $replica
+            assert_equal -1 [$replica httl h FIELDS 1 f1]
+
+            assert_replication_stream $repl {
+                {select *}
+                {hpexpireat h * FIELDS 1 f0}
+                {hpexpireat h * FIELDS 1 f1}
+                {hpersist h FIELDS 1 f1}
+                {hdel h f0}
+            }
+            close_replication_stream $repl
+            $replica replicaof no one
+            $replica config set hash-max-listpack-entries 512
+            r config set hash-max-listpack-entries 512
+        }
+    }
+}
