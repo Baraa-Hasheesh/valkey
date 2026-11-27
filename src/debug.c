@@ -426,7 +426,8 @@ sds hfeIndexCheckDb(serverDb *db) {
     rax *seen = raxNew(); /* hashes found in the index, by pointer */
     void *next;
 
-    kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys_with_volatile_items, HASHTABLE_ITER_SAFE);
+    /* The index also holds hashes in importing slots, so the live set must include them. */
+    kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys_with_volatile_items, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_INCLUDE_IMPORTING);
     while (!err && kvstoreIteratorNext(kvs_it, &next)) {
         robj *o = next;
         raxInsert(live, (unsigned char *)&o, sizeof(o), o, NULL);
@@ -435,7 +436,7 @@ sds hfeIndexCheckDb(serverDb *db) {
             if (cache != VOLATILE_TRACKED_NOT_INDEXED) err = hfeIndexFail("hash without volatile fields has a cache", o);
         } else if (cache == VOLATILE_TRACKED_NOT_INDEXED) {
             err = hfeIndexFail("hash with volatile fields is not in the index", o);
-        } else if (cache > hashTypeGetEarliestExpiry(o)) {
+        } else if (!hfeIndexCacheAllowed(o, cache)) {
             err = hfeIndexFail("cached expiry is later than the earliest field expiry", o);
         }
     }
@@ -521,6 +522,10 @@ void debugCommand(client *c) {
             "HFE-INDEX-CHECK",
             "    Check the per-DB index of hashes with volatile fields against the keys tracked",
             "    for them. Reply OK, or an error naming the first inconsistent key.",
+            "HFE-FIELDS-STATS",
+            "    Reply with a map of visited, requeued and fast_cycles counters of the FIELDS active expire job.",
+            "HFE-CACHE <key>",
+            "    Reply with the tracked expiry of a hash in the HFE index, or -1 when it is not indexed.",
             "HFE-INDEX-DEFRAG-STATS",
             "    Reply with the number of index bucket visits made by the active defrag stage",
             "    of the HFE index since the last CONFIG RESETSTAT.",
@@ -1163,6 +1168,23 @@ void debugCommand(client *c) {
             addReplyErrorSds(c, err);
         } else {
             addReply(c, shared.ok);
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "hfe-fields-stats") && c->argc == 2) {
+        addReplyMapLen(c, 3);
+        addReplyBulkCString(c, "visited");
+        addReplyLongLong(c, server.stat_hfe_fields_visited);
+        addReplyBulkCString(c, "requeued");
+        addReplyLongLong(c, server.stat_hfe_fields_requeued);
+        addReplyBulkCString(c, "fast_cycles");
+        addReplyLongLong(c, server.stat_hfe_fields_fast_cycles);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "hfe-cache") && c->argc == 3) {
+        robj *o = lookupKeyReadWithFlags(c->db, c->argv[2], LOOKUP_NOEFFECTS);
+        if (o == NULL) {
+            addReplyError(c, "no such key");
+        } else if (checkType(c, o, OBJ_HASH)) {
+            return;
+        } else {
+            addReplyLongLong(c, hashTypeGetTrackedExpiry(o));
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "hfe-index-defrag-stats") && c->argc == 2) {
         addReplyLongLong(c, server.stat_hfe_index_defrag_visits);

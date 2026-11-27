@@ -183,9 +183,11 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
 
 static long long dbIndexGetExpiry(const void *entry);
 
-/* True when 'cache' is an allowed tracked expiry for the hash: not later than its earliest-expiry estimate. */
+/* True when 'cache' is an allowed tracked expiry for the hash: not later than its earliest-expiry estimate, or not
+ * later than the re-queue delay from now. The second clause accepts a hash re-queued by the FIELDS active expire job,
+ * whose cache is later than its estimate. */
 bool hfeIndexCacheAllowed(robj *o, long long cache) {
-    return cache <= hashTypeGetEarliestExpiry(o);
+    return cache <= hashTypeGetEarliestExpiry(o) || cache <= server.mstime + ACTIVE_EXPIRE_REQUEUE_MS;
 }
 
 /* For hash keys, updates the tracking after a write to a hash that had or has volatile fields.
