@@ -178,6 +178,34 @@ tags "modules" {
             assert_equal {PONG} [r ping]
         }
 
+        test {Test active hash field expire when a post job deletes the key: no HDEL after the DEL} {
+            r flushall
+            set repl [attach_to_replication_stream]
+            r hset hexpired_del_y f1 v1 f2 v2
+            r hpexpire hexpired_del_y 10 FIELDS 1 f1
+
+            wait_for_condition 100 50 {
+                [r exists hexpired_del_y] == 0
+            } else {
+                fail "Post job did not delete the key"
+            }
+            # A marker write: nothing for the key may be propagated between the DEL and it.
+            r set marker 1
+            assert_replication_stream $repl {
+                {select *}
+                {hset hexpired_del_y f1 v1 f2 v2}
+                {hpexpireat hexpired_del_y * FIELDS 1 f1}
+                {multi}
+                {hdel hexpired_del_y f1}
+                {incr expired}
+                {del hexpired_del_y}
+                {lpush before_deleted hexpired_del_y}
+                {exec}
+                {set marker 1}
+            }
+            close_replication_stream $repl
+        } {} {needs:repl}
+
         test {Test active hash field expire when a post job replaces the key with a string} {
             r flushall
             # f2 has no TTL, so the expired batch leaves the hash in place, and only the

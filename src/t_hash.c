@@ -1618,7 +1618,10 @@ void hdelCommand(client *c) {
             }
             deleted++;
             if (hashTypeLength(o) == 0) {
-                if (hash_volatile_items) serverAssert(dbIndexUntrackAt(c->db, o, tracked_before));
+                if (hash_volatile_items) {
+                    bool removed = dbIndexUntrackAt(c->db, o, tracked_before);
+                    serverAssert(removed);
+                }
                 dbDelete(c->db, c->argv[1]); /* The index entry was untracked above; dbDelete sees the sentinel. */
                 keyremoved = true;
                 break;
@@ -1696,7 +1699,10 @@ void hgetdelCommand(client *c) {
             }
             deleted++;
             if (hashTypeLength(o) == 0) {
-                if (hash_volatile_items) serverAssert(dbIndexUntrackAt(c->db, o, tracked_before));
+                if (hash_volatile_items) {
+                    bool removed = dbIndexUntrackAt(c->db, o, tracked_before);
+                    serverAssert(removed);
+                }
                 dbDelete(c->db, c->argv[1]);
                 keyremoved = true;
                 o = NULL;

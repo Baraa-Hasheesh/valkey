@@ -239,8 +239,7 @@ start_server {tags {"hashexpire external:skip"}} {
         r debug set-active-expire 1
         hfe_gate_fill_far 200
         set before [s expired_fields]
-        set user0 [s used_cpu_user]
-        set sys0 [s used_cpu_sys]
+        set stats0 [r debug hfe-fields-stats]
         # Two window lengths of idle time, with no due field.
         set start [hfe_gate_now_ms]
         wait_for_condition 1000 20 {
@@ -248,8 +247,8 @@ start_server {tags {"hashexpire external:skip"}} {
         } else {
             fail "clock did not advance"
         }
-        # Logged only, for the cost note. Not an assertion.
-        puts [format "idle RAX gate cpu over %d ms: user %.3f s, sys %.3f s" [expr {[hfe_gate_now_ms] - $start}] [expr {[s used_cpu_user] - $user0}] [expr {[s used_cpu_sys] - $sys0}]]
+        # No fast cycle ran and no hash was popped while nothing was due.
+        assert_equal $stats0 [r debug hfe-fields-stats]
         assert_equal $before [s expired_fields]
         assert_equal 200 [r dbsize]
         assert_equal OK [r debug hfe-index-check]

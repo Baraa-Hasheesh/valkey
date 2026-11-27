@@ -134,16 +134,7 @@ typedef struct {
     unsigned long expired; /* num keys expired */
     mstime_t ttl_sum;      /* sum of ttl for key with ttl not yet expired */
     int ttl_samples;       /* num keys with ttl not yet expired */
-
-    /* Entry-specific fields */
-    unsigned long max_entries;     /* Max number of entries (e.g. fields) to expire during this scan */
-    bool has_more_expired_entries; /* True if the hash likely has more fields to expire */
 } expireScanData;
-
-typedef struct activeExpireFieldIterator {
-    int current_db;
-    unsigned long cursor; /* Cursor for keys with volatile items (field-level TTL) */
-} activeExpireFieldIterator;
 
 void expireScanCallback(void *privdata, void *entry, int didx) {
     robj *val = entry;
@@ -482,7 +473,6 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
 
         data.ttl_sum = 0;
         data.ttl_samples = 0;
-        data.max_entries = keys_per_loop * 4;
         data.db = db;
 
         int db_done = 0; /* The scan of the current DB is done? */
@@ -492,15 +482,9 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
 
         kvstore *kvs = NULL;
         if (db) {
-            switch (jobType) {
-            case KEYS:
-                kvs = db->expires;
-                scan_cb = expireScanCallback;
-                time_check_mask = 0xf; /* For regular keys we can check the time condition every 16 loop iterations */
-                break;
-            default:
-                serverPanic("Unknown active expiry job type %d.", jobType);
-            }
+            kvs = db->expires;
+            scan_cb = expireScanCallback;
+            time_check_mask = 0xf; /* For regular keys we can check the time condition every 16 loop iterations */
         }
 
         if (db && kvstoreSize(kvs)) dbs_performed++;
@@ -550,8 +534,8 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                 unsigned long cursor = db->expiry[jobType].cursor;
                 cursor = kvstoreScan(kvs, cursor, -1, -1, scan_cb,
                                      expireShouldSkipTableForSamplingCb, &data);
-                if (!data.has_more_expired_entries) db->expiry[jobType].cursor = cursor;
-                if (db->expiry[jobType].cursor == 0 && !data.has_more_expired_entries) {
+                db->expiry[jobType].cursor = cursor;
+                if (db->expiry[jobType].cursor == 0) {
                     db_done = 1;
                     break;
                 }
