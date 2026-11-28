@@ -10,6 +10,9 @@ extern "C" {
 #include "server.h"
 }
 
+/* dbSwapDatabases is not declared in server.h. */
+extern "C" int dbSwapDatabases(int id1, int id2);
+
 /* Per-DB volatile-items index (db->volatile_items_by_expiry) and its helpers
  * dbIndexTrack, dbIndexTrackAt, dbIndexUntrack and dbIndexUntrackAt (db.c), and
  * the read-only consistency check hfeIndexCheckDb (debug.c).
@@ -86,6 +89,19 @@ class HfeIndexTest : public ::testing::Test {
         o = objectSetKeyNameAndExpire(o, key, EXPIRY_NONE);
         objs[nobjs++] = o;
         return o;
+    }
+
+    /* Hands a fixture hash to the keyspace: it leaves objs[], so TearDown
+     * neither deletes nor decrRefs it, and kvstoreRelease frees it once. */
+    void giveToKeyspace(robj *o) {
+        for (int i = 0; i < nobjs; i++) {
+            if (objs[i] == o) {
+                objs[i] = objs[nobjs - 1];
+                nobjs--;
+                break;
+            }
+        }
+        kvstoreHashtableAdd(db->keys, 0, o);
     }
 
     bool inKvstore(robj *o) {
@@ -455,4 +471,233 @@ TEST_F(HfeIndexTest, MemorySweepOfIndexEntries) {
         zfree(hs);
         zfree(exps);
     }
+}
+
+/* Adds a hash with one volatile field to the keyspace of 'd' under 'key', and
+ * files it in the index, as the write path does. The keyspace owns the hash.
+ * dbAdd is not used: it sends a keyspace notification, which needs module state
+ * the unit binary does not set up. */
+static robj *addIndexedHash(serverDb *d, const char *key) {
+    robj *o = createHashObject();
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + HFE_IDX_TTL, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE,
+                &expired);
+    o = objectSetKeyNameAndExpire(o, key, EXPIRY_NONE);
+    kvstoreHashtableAdd(d->keys, 0, o);
+    dbTrackKeyWithVolatileItems(d, o);
+    dbIndexTrack(d, o);
+    return o;
+}
+
+/* Scenario 1 (SWAPDB): the index entries follow the hashes. dbSwapDatabases is
+ * the production path. After the swap the hash is in server.db[1], so the index
+ * entry must be in server.db[1] too, and server.db[0] must have none. The swap
+ * is undone before the end, so the fixture frees its own DB. */
+TEST_F(HfeIndexTest, SwapDbMovesIndexWithHashes) {
+    serverDb *other = createDatabase(1);
+    int saved_dbnum = server.dbnum;
+    serverDb **saved_db = server.db;
+    serverDb *arr[2] = {db, other};
+    server.dbnum = 2;
+    server.db = arr;
+
+    addIndexedHash(db, "h1");
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+
+    EXPECT_EQ(dbSwapDatabases(0, 1), C_OK);
+    EXPECT_EQ(vsetSize(&other->volatile_items_by_expiry), 1u);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    if (vsetSize(&other->volatile_items_by_expiry) == 1) {
+        sds err = hfeIndexCheckDb(other);
+        EXPECT_TRUE(err == NULL) << (err ? err : sdsempty());
+        if (err) sdsfree(err);
+    }
+
+    EXPECT_EQ(dbSwapDatabases(0, 1), C_OK);
+    server.dbnum = saved_dbnum;
+    server.db = saved_db;
+
+    /* The hash is back in db, so the fixture's TearDown frees it with the keyspace. */
+    vsetClear(&other->volatile_items_by_expiry);
+    vsetRelease(&other->volatile_items_by_expiry);
+    kvstoreRelease(other->keys);
+    kvstoreRelease(other->expires);
+    kvstoreRelease(other->keys_with_volatile_items);
+    dictRelease(other->blocking_keys);
+    dictRelease(other->blocking_keys_unblock_on_nokey);
+    dictRelease(other->ready_keys);
+    dictRelease(other->watched_keys);
+    zfree(other);
+}
+
+/* Whole-DB and pointer-move paths (t5). The keyspace owns the hashes it holds
+ * (giveToKeyspace), so kvstoreRelease frees them once, and TearDown does not. */
+
+/* t5 scenario 2: sync empty (emptyDbStructure, as FLUSHDB and FLUSHALL do)
+ * must clear the index at the same point it empties the kvstore. */
+TEST_F(HfeIndexTest, SyncEmptyClearsIndex) {
+    robj *a = newHash("h1", true);
+    robj *b = newHash("h2", false);
+    giveToKeyspace(a);
+    giveToKeyspace(b);
+    dbIndexTrack(db, a);
+    dbIndexTrack(db, b);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 2u);
+
+    serverDb *arr[1] = {db};
+    emptyDbStructure(arr, 0, 0, NULL);
+    EXPECT_EQ(kvstoreSize(db->keys), 0u);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    /* Only read the index once it is known to be empty: on a broken tree its
+     * entries point to hashes the keyspace has already freed. */
+    if (vsetSize(&db->volatile_items_by_expiry) == 0) {
+        expectCheckOk();
+        /* The DB stays in use: the cleared index accepts a new track. */
+        robj *c = newHash("h3", false);
+        giveToKeyspace(c);
+        dbIndexTrack(db, c);
+        EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+        expectCheckOk();
+    }
+}
+
+/* t5 scenario 7 (refcount-1 swap path of dbSetValue, reached through
+ * dbReplaceValue): a keyspace hash with volatile fields is in the index. The
+ * value is replaced by a non-volatile hash. The old entry must leave the index,
+ * because after the swap the keyspace robj carries the new payload and cache. */
+TEST_F(HfeIndexTest, ReplaceValueSwapPathUntracksOldRobj) {
+    robj *o = newHash("h1", true);
+    giveToKeyspace(o);
+    dbIndexTrack(db, o);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+
+    bool expired = false;
+    robj *val = createHashObject();
+    hashTypeSet(val, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    robj *key = createStringObject("h1", 2);
+    robj *valref = val;
+    dbReplaceValue(db, key, &valref);
+    decrRefCount(key);
+
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    if (vsetSize(&db->volatile_items_by_expiry) == 0) expectCheckOk();
+}
+
+/* t5 scenario 3, async flush: emptyDbAsync cannot run in the unit binary (it
+ * needs the bio threads), so this performs the same detach and install by hand,
+ * then calls lazyfreeFreeDatabase directly. The index goes to the lazyfree job
+ * as a heap copy, and the job frees only its buckets. The entry is a keyspace
+ * robj, freed once by kvstoreRelease of the old keyspace. */
+TEST_F(HfeIndexTest, AsyncFlushDetachesIndexAndFreesBuckets) {
+    robj *a = newHash("h1", true);
+    robj *b = newHash("h2", false);
+    giveToKeyspace(a);
+    giveToKeyspace(b);
+    dbIndexTrack(db, a);
+    dbIndexTrack(db, b);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 2u);
+
+    kvstore *oldkeys = db->keys, *oldexpires = db->expires, *oldkvv = db->keys_with_volatile_items;
+    db->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+    db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+    db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+    vset *oldindex = (vset *)zmalloc(sizeof(vset));
+    *oldindex = db->volatile_items_by_expiry;
+    vsetInit(&db->volatile_items_by_expiry);
+
+    /* The live index is the new empty one at once, and the job has the old. */
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    EXPECT_EQ(vsetSize(oldindex), 2u);
+    expectCheckOk();
+
+    void *args[4] = {oldkeys, oldexpires, oldkvv, oldindex};
+    lazyfreeFreeDatabase(args);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    expectCheckOk();
+}
+
+/* t5 scenario 5/6, realloc helper: old == new with a tracked entry is a no-op
+ * on the index, and the entry stays findable under its cache. */
+TEST_F(HfeIndexTest, ReplaceReallocatedSameObjectKeepsEntry) {
+    robj *o = newHash("h1", true);
+    dbIndexTrack(db, o);
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    dbIndexReplaceReallocated(db, o, o, tracked);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), tracked);
+    EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+}
+
+/* t5 scenario 6, realloc with a sentinel robj: a hash that is not in the index
+ * is moved with the sentinel cache. The index is unchanged, and its size is the
+ * same. The tracked entry of hash A is not touched. */
+TEST_F(HfeIndexTest, ReplaceReallocatedSentinelLeavesIndexUnchanged) {
+    robj *a = newHash("hA", false);
+    dbIndexTrack(db, a);
+    robj *b = newHash("hB", false);
+    long long tracked_a = hashTypeGetTrackedExpiry(a);
+    dbIndexReplaceReallocated(db, b, b, VOLATILE_TRACKED_NOT_INDEXED);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(a), tracked_a);
+    EXPECT_TRUE(dbIndexUntrackAt(db, a, tracked_a));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+}
+
+/* t5 scenario 5, moved pointer through the production caller: setExpire adds
+ * an expire to an indexed hash with volatile fields. objectSetExpire reallocates
+ * the robj (the expire field grows it), so the index entry must move to the new
+ * pointer under the same cache. Valgrind proves the old pointer is not read. */
+TEST_F(HfeIndexTest, SetExpireReallocMovesIndexedHash) {
+    robj *o = newHash("h1", true);
+    giveToKeyspace(o);
+    dbIndexTrack(db, o);
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+
+    robj *key = createStringObject("h1", 2);
+    robj *n = setExpire(NULL, db, key, mstime() + 100000);
+    decrRefCount(key);
+    /* The robj grows with the expire field, so the pointer must move. */
+    EXPECT_NE(n, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    if (vsetSize(&db->volatile_items_by_expiry) == 1) {
+        expectCheckOk();
+        EXPECT_EQ(hashTypeGetTrackedExpiry(n), tracked);
+        EXPECT_TRUE(dbIndexUntrackAt(db, n, tracked));
+        EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    }
+}
+
+/* t5 scenario 7, shared path of dbSetValue: the OLD value is shared (refcount
+ * 2), and the new value is a fresh non-volatile hash with refcount 1. The
+ * else branch then reuses the new value's ptr (object.c objectSetKeyAndExpire),
+ * so nothing panics. The old entry must leave the index before the replace. */
+TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
+    robj *o = newHash("h1", true);
+    giveToKeyspace(o);
+    dbIndexTrack(db, o);
+    incrRefCount(o); /* a second holder: old->refcount == 2 */
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+
+    bool expired = false;
+    robj *val = createHashObject();
+    hashTypeSet(val, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    robj *key = createStringObject("h1", 2);
+    robj *valref = val;
+    dbReplaceValue(db, key, &valref);
+    decrRefCount(key);
+
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    if (vsetSize(&db->volatile_items_by_expiry) == 0) expectCheckOk();
+
+    /* The keyspace now holds a pointer that is not o. */
+    void *found = NULL;
+    sds lookup = sdsnew("h1");
+    ASSERT_TRUE(kvstoreHashtableFind(db->keys, 0, lookup, &found));
+    sdsfree(lookup);
+    EXPECT_NE(found, (void *)o);
+
+    /* Drop the extra reference. The keyspace no longer holds o. */
+    decrRefCount(o);
 }
