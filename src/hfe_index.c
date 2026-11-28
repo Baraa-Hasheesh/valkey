@@ -41,6 +41,28 @@ bool hfeIndexUpdate(hfeIndex *idx, robj *oldo, robj *newo, long long old_expiry,
     return vsetUpdateEntry(&idx->set, hfeIndexGetExpiry, dbIndexTag(oldo), dbIndexTag(newo), old_expiry, new_expiry);
 }
 
+typedef struct {
+    hfeIndexPopFunc fn;
+    void *ctx;
+} hfeIndexPopCtx;
+
+static int hfeIndexPopAdapter(void *entry, void *ctx) {
+    hfeIndexPopCtx *pc = ctx;
+    return pc->fn(dbIndexUntag(entry), pc->ctx);
+}
+
+size_t hfeIndexPopDue(hfeIndex *idx, hfeIndexPopFunc fn, mstime_t now, size_t max_count, void *ctx) {
+    if (!vsetIsValid(&idx->set) || vsetIsEmpty(&idx->set)) return 0;
+    if (vsetEstimatedEarliestExpiry(&idx->set, hfeIndexGetExpiry) > now) return 0;
+    hfeIndexPopCtx pc = {fn, ctx};
+    return vsetRemoveExpired(&idx->set, hfeIndexGetExpiry, hfeIndexPopAdapter, now, max_count, &pc);
+}
+
+long long hfeIndexEarliestPossible(hfeIndex *idx) {
+    serverAssert(!vsetIsEmpty(&idx->set));
+    return vsetEstimatedEarliestExpiry(&idx->set, hfeIndexGetExpiry);
+}
+
 void hfeIndexStats(hfeIndex *idx, size_t *entries, size_t *bytes) {
     if (entries) *entries = vsetSize(&idx->set);
     if (bytes) *bytes = vsetMemUsage(&idx->set);

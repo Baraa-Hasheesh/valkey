@@ -178,9 +178,40 @@ class HfeIndexTest : public ::testing::Test {
         sdsfree(err);
     }
 
+    /* A due field of a hash in an importing
+     * slot is not reclaimed by the FIELDS loop. The hash is re-queued at
+     * now + ACTIVE_EXPIRE_REQUEUE_MS, before any cache write. The later reclaim
+     * after the import is covered by the cluster test. */
+    void runImportingRequeue(bool as_hashtable) {
+        /* activeExpireFieldsDb reads the clock through getMonotonicUs, set by monotonicInit. */
+        monotonicInit();
+        robj *o = newHash("h1", as_hashtable);
+        int didx = getKVStoreIndexForKey(objectGetKey(o));
+        /* The importing flag is set only on an empty slot, so set it before the hash joins the DB. */
+        kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 1);
+        giveToKeyspace(o);
+        dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+        mstime_t saved = server.mstime;
+
+        /* newHash sets f1 at mstime() + HFE_IDX_TTL, so f1 is due at that time. */
+        mstime_t due_now = mstime() + HFE_IDX_TTL + 1000;
+        server.mstime = due_now;
+
+        long visited = 0, reclaimed = 0;
+        activeExpireFieldsDb(db, getMonotonicUs(), 1000000000LL, &visited, &reclaimed);
+        EXPECT_EQ(visited, 1);
+        EXPECT_EQ(reclaimed, 0);
+        EXPECT_EQ(hashTypeLength(o), 2u);
+        EXPECT_EQ(hashTypeGetTrackedExpiry(o), due_now + ACTIVE_EXPIRE_REQUEUE_MS);
+        expectCheckOk();
+
+        /* Restore the state the import left: clear the flag and the test clock. */
+        kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 0);
+        server.mstime = saved;
+    }
 };
 
-/* Collects the hashes that hfeIndexIterate passes to its callback. */
+/* Collects the hashes that hfeIndexIterate and hfeIndexPopDue pass to their callbacks. */
 #define HFE_IDX_SEEN_MAX 4
 typedef struct {
     robj *seen[HFE_IDX_SEEN_MAX];
@@ -261,6 +292,101 @@ TEST_F(HfeIndexTest, IterateVisitsEachHashOnceAndStopsOnFalse) {
     hfeIndexIterate(db->volatile_items_by_expiry, hfeIdxIterateVisit, &first);
     EXPECT_EQ(first.count, 1);
     expectCheckOk();
+}
+
+/* hfeIndexPopDue on an empty index returns 0 and calls nothing. */
+TEST_F(HfeIndexTest, PopDueOnEmptyIndexReturnsZero) {
+    hfeIdxCollect c = {{NULL, NULL, NULL, NULL}, 0, 0};
+    size_t n = hfeIndexPopDue(db->volatile_items_by_expiry, hfeIdxPopVisit, mstime() + HFE_IDX_TTL * 10, 10, &c);
+    EXPECT_EQ(n, 0u);
+    EXPECT_EQ(c.count, 0);
+}
+
+/* hfeIndexPopDue with a front bound later than now returns 0, calls nothing, and removes nothing.
+ * Two hashes are due at T + HFE_IDX_TTL and one at T + 10 * HFE_IDX_TTL. */
+TEST_F(HfeIndexTest, PopDueNotYetDueReturnsZero) {
+    long long T = mstime();
+    robj *a = newHash("hA", false);
+    robj *b = newHash("hB", true);
+    robj *c = newHash("hC", false);
+    bool expired = false;
+    hashTypeSet(c, sdsnew("f1"), sdsnew("v1"), T + 10 * HFE_IDX_TTL, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexSet(db, a, hashTypeGetEarliestExpiry(a));
+    dbIndexSet(db, b, hashTypeGetEarliestExpiry(b));
+    dbIndexSet(db, c, hashTypeGetEarliestExpiry(c));
+    ASSERT_EQ(idxSize(db), 3u);
+
+    hfeIdxCollect got = {{NULL, NULL, NULL, NULL}, 0, 0};
+    size_t n = hfeIndexPopDue(db->volatile_items_by_expiry, hfeIdxPopVisit, T, 10, &got);
+    EXPECT_EQ(n, 0u);
+    EXPECT_EQ(got.count, 0);
+    EXPECT_EQ(idxSize(db), 3u);
+    expectCheckOk();
+}
+
+/* hfeIndexPopDue pops the due hashes, passes their untagged pointers to the callback, and leaves the
+ * later hash in the index. A popped hash is then re-queued the way the expire pass does it (mark not indexed, then
+ * set at now + ACTIVE_EXPIRE_REQUEUE_MS). */
+TEST_F(HfeIndexTest, PopDueRemovesDueHashesAndKeepsLaterOne) {
+    long long T = mstime();
+    robj *a = newHash("hA", false);
+    robj *b = newHash("hB", true);
+    robj *c = newHash("hC", false);
+    bool expired = false;
+    hashTypeSet(c, sdsnew("f1"), sdsnew("v1"), T + 10 * HFE_IDX_TTL, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexSet(db, a, hashTypeGetEarliestExpiry(a));
+    dbIndexSet(db, b, hashTypeGetEarliestExpiry(b));
+    dbIndexSet(db, c, hashTypeGetEarliestExpiry(c));
+    long long c_cache = hashTypeGetTrackedExpiry(c);
+    long long due = T + HFE_IDX_TTL + 1000;
+
+    hfeIdxCollect got = {{NULL, NULL, NULL, NULL}, 0, 0};
+    size_t n = hfeIndexPopDue(db->volatile_items_by_expiry, hfeIdxPopVisit, due, 10, &got);
+    EXPECT_EQ(n, 2u);
+    EXPECT_EQ(got.count, 2);
+    EXPECT_EQ(hfeIdxCountSeen(&got, a), 1);
+    EXPECT_EQ(hfeIdxCountSeen(&got, b), 1);
+    EXPECT_EQ(hfeIdxCountSeen(&got, c), 0);
+
+    size_t entries = 0;
+    hfeIndexStats(db->volatile_items_by_expiry, &entries, NULL);
+    EXPECT_EQ(entries, 1u);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(c), c_cache);
+
+    /* Re-queue the popped hashes as the expire pass does, so the check sees them indexed again. The requeue
+     * clause is relative to the server clock, so the clock is the pop time while the hashes are re-queued. */
+    mstime_t saved = server.mstime;
+    server.mstime = due;
+    for (int i = 0; i < 2; i++) {
+        dbIndexMarkNotIndexed(db, got.seen[i]);
+        dbIndexSet(db, got.seen[i], due + ACTIVE_EXPIRE_REQUEUE_MS);
+    }
+    EXPECT_EQ(idxSize(db), 3u);
+    expectCheckOk();
+    server.mstime = saved;
+}
+
+/* hfeIndexPopDue pops at most max_count hashes. */
+TEST_F(HfeIndexTest, PopDueHonorsMaxCount) {
+    long long T = mstime();
+    robj *a = newHash("hA", false);
+    robj *b = newHash("hB", true);
+    dbIndexSet(db, a, hashTypeGetEarliestExpiry(a));
+    dbIndexSet(db, b, hashTypeGetEarliestExpiry(b));
+    long long due = T + HFE_IDX_TTL + 1000;
+
+    hfeIdxCollect got = {{NULL, NULL, NULL, NULL}, 0, 0};
+    size_t n = hfeIndexPopDue(db->volatile_items_by_expiry, hfeIdxPopVisit, due, 1, &got);
+    EXPECT_EQ(n, 1u);
+    EXPECT_EQ(got.count, 1);
+    EXPECT_EQ(idxSize(db), 1u);
+
+    mstime_t saved = server.mstime;
+    server.mstime = due;
+    dbIndexMarkNotIndexed(db, got.seen[0]);
+    dbIndexSet(db, got.seen[0], due + ACTIVE_EXPIRE_REQUEUE_MS);
+    expectCheckOk();
+    server.mstime = saved;
 }
 
 /* Listpack form: one entry, cache near now + HFE_IDX_TTL. */
@@ -926,6 +1052,40 @@ TEST_F(HfeIndexTest, HelperPathCase3NotIndexedScans) {
     }
 }
 
+/* Hashtable, requeued (case 1 with the requeue clause). The FIELDS active expire job re-queues an indexed hash
+ * at now + ACTIVE_EXPIRE_REQUEUE_MS, so its cache (t0 + 1000) is later than its earliest field (t0 + 100), which
+ * the requeue clause of hfeIndexCacheAllowed accepts. A new TTL at H = t0 + 500 is earlier than that cache, so
+ * case 1 must set the cache to H. A caller that files the hash at the estimate instead moves the cache to
+ * t0 + 100, and the EXPECT below catches it. */
+TEST_F(HfeIndexTest, HelperPathCase1RequeuedHashtableEarlierHint) {
+    server.enable_debug_assert = 1;
+    long long t0 = mstime();
+    server.mstime = t0;
+    robj *o = createHashObject();
+    bool expired = false;
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t0 + 100, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t0 + 100000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
+    objs[nobjs++] = o;
+
+    dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), t0 + 100);
+    dbIndexRemove(db, o, t0 + 100);
+    dbIndexSet(db, o, t0 + ACTIVE_EXPIRE_REQUEUE_MS);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), t0 + ACTIVE_EXPIRE_REQUEUE_MS);
+    expectCheckOk();
+
+    long long h = t0 + 500;
+    hashTypeSet(o, sdsnew("f3"), sdsnew("v3"), h, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, true, t0 + ACTIVE_EXPIRE_REQUEUE_MS, h);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), h);
+    EXPECT_EQ(idxSize(db), 1u);
+    EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
 /* Defrag of the index buckets (the index defrag stage, t8). The callback copies
  * bucket memory only. It never reads or moves an entry, which is the contract
  * the per-hash field defrag uses. vsetScanDefrag walks the buckets with a cursor
@@ -936,4 +1096,148 @@ static void *hfeIdxBucketCopy(void *ptr) {
     memcpy(newptr, ptr, size);
     zfree(ptr);
     return newptr;
+}
+
+TEST_F(HfeIndexTest, DefragWalkMovesBucketsKeepsEntries) {
+    /* 100 entries stay in one VECTOR bucket. Above 127 entries the index is a
+     * RAX, and vsetScanDefrag relocates RAX nodes with activeDefragAlloc, not
+     * with the callback. That needs allocatorDefragInit, which this fixture
+     * does not run, so the RAX path is not covered here. */
+    static const int n = 100;
+    long long now = mstime();
+    robj **hs = (robj **)zcalloc(sizeof(robj *) * n);
+    long long *exps = (long long *)zcalloc(sizeof(long long) * n);
+    for (int i = 0; i < n; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "dfg-%d", i);
+        exps[i] = now + 1000 + (long long)i * 7;
+        robj *o = createHashObject();
+        bool expired = false;
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), exps[i], HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        o = objectSetKeyNameAndExpire(o, name, EXPIRY_NONE);
+        hs[i] = o;
+        dbIndexSet(db, o, exps[i]);
+    }
+    ASSERT_EQ(idxSize(db), (size_t)n);
+
+    /* Snapshot the entries before the walk. */
+    robj **before = (robj **)zcalloc(sizeof(robj *) * n);
+    int count = 0;
+    vsetIterator it;
+    vsetInitIterator(idxVset(db), &it);
+    void *entry;
+    while (vsetNext(&it, &entry)) {
+        if (count < n) before[count] = dbIndexUntag(entry);
+        count++;
+    }
+    EXPECT_EQ(count, n);
+
+    /* Walk all the buckets, one cursor step at a time. */
+    size_t cursor = 0;
+    size_t steps = 0;
+    do {
+        cursor = hfeIndexDefragStep(db->volatile_items_by_expiry, cursor, hfeIdxBucketCopy);
+        steps++;
+    } while (cursor != 0 && steps < 1000000);
+    EXPECT_EQ(cursor, 0u);
+
+    /* Same size, and every entry is still in the index as the same pointer. */
+    EXPECT_EQ(idxSize(db), (size_t)n);
+    robj **after = (robj **)zcalloc(sizeof(robj *) * n);
+    count = 0;
+    vsetInitIterator(idxVset(db), &it);
+    while (vsetNext(&it, &entry)) {
+        if (count < n) after[count] = dbIndexUntag(entry);
+        count++;
+    }
+    EXPECT_EQ(count, n);
+    for (int i = 0; i < n; i++) {
+        bool found = false;
+        for (int j = 0; j < n && !found; j++) found = (before[i] == after[j]);
+        EXPECT_TRUE(found) << "entry " << i << " is missing or moved after the defrag walk";
+    }
+
+    /* Clean up: untrack every entry, then free the hashes. */
+    for (int i = 0; i < n; i++) {
+        EXPECT_TRUE(dbIndexRemove(db, hs[i], exps[i]));
+        decrRefCount(hs[i]);
+    }
+    EXPECT_EQ(idxSize(db), 0u);
+    zfree(before);
+    zfree(after);
+    zfree(hs);
+    zfree(exps);
+}
+
+/* Listpack and hashtable forms. */
+TEST_F(HfeIndexTest, FieldsLoopRequeuesImportingListpackHash) {
+    runImportingRequeue(false);
+}
+
+TEST_F(HfeIndexTest, FieldsLoopRequeuesImportingHashtableHash) {
+    runImportingRequeue(true);
+}
+
+/* The stat counts a requeued hash when the pass visits it, not when it
+ * pops it. Three due hashes in one importing slot pop in one batch. The pass starts one second in the past with a
+ * zero time limit, so it stops after its first visit. Only that hash is visited and counted. The two unvisited hashes
+ * are reinserted at their estimate, and the next pass visits and counts each of them once. The hash keys share a
+ * hash tag, so they map to one slot in cluster mode too. */
+TEST_F(HfeIndexTest, FieldsLoopCountsRequeueAtVisit) {
+    monotonicInit();
+    const char *names[3] = {"{t}h1", "{t}h2", "{t}h3"};
+    robj *o[3];
+    sds probe = sdsnew(names[0]);
+    int didx = getKVStoreIndexForKey(probe);
+    sdsfree(probe);
+    /* The importing flag is set only on an empty slot, so set it before the first hash joins the DB. */
+    kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 1);
+    for (int i = 0; i < 3; i++) {
+        o[i] = newHash(names[i], false);
+        giveToKeyspace(o[i]);
+        dbIndexSet(db, o[i], hashTypeGetEarliestExpiry(o[i]));
+    }
+    mstime_t saved = server.mstime;
+
+    /* newHash sets f1 at mstime() + HFE_IDX_TTL, so every f1 is due at due_now. */
+    mstime_t due_now = mstime() + HFE_IDX_TTL + 1000;
+    server.mstime = due_now;
+    long long before = server.stat_hfe_fields_requeued;
+
+    /* Start in the past, so the first visit overruns the zero limit and stops the pass. */
+    long visited = 0, reclaimed = 0;
+    activeExpireFieldsDb(db, getMonotonicUs() - 1000000, 0, &visited, &reclaimed);
+    EXPECT_EQ(visited, 1);
+    EXPECT_EQ(reclaimed, 0);
+    EXPECT_EQ(server.stat_hfe_fields_requeued - before, 1);
+
+    /* The unvisited hashes are due again. Each is requeued and counted once when the next pass visits it. */
+    visited = 0;
+    reclaimed = 0;
+    activeExpireFieldsDb(db, getMonotonicUs(), 1000000000LL, &visited, &reclaimed);
+    EXPECT_EQ(visited, 2);
+    EXPECT_EQ(reclaimed, 0);
+    EXPECT_EQ(server.stat_hfe_fields_requeued - before, 3);
+    for (int i = 0; i < 3; i++) {
+        EXPECT_EQ(hashTypeGetTrackedExpiry(o[i]), due_now + ACTIVE_EXPIRE_REQUEUE_MS);
+        EXPECT_EQ(hashTypeLength(o[i]), 2u);
+    }
+    expectCheckOk();
+
+    /* Restore the state the import left: clear the flag and the test clock. */
+    kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 0);
+    server.mstime = saved;
+}
+
+/* An empty index has no due front, so the pass returns false at once, visits
+ * nothing and reclaims nothing. The empty check runs before hfeIndexEarliestPossible, which asserts a non-empty index,
+ * so this also fails if that check is dropped once the assert is added. */
+TEST_F(HfeIndexTest, FieldsPassOnEmptyIndexVisitsNothing) {
+    monotonicInit();
+    long visited = 0, reclaimed = 0;
+    bool timelimit = activeExpireFieldsDb(db, getMonotonicUs(), 1000000000LL, &visited, &reclaimed);
+    EXPECT_FALSE(timelimit);
+    EXPECT_EQ(visited, 0);
+    EXPECT_EQ(reclaimed, 0);
+    expectCheckOk();
 }

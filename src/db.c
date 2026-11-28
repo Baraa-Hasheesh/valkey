@@ -183,9 +183,11 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
     return o;
 }
 
-/* True when 'cache' is an allowed tracked expiry for the hash: not later than its earliest-expiry estimate. */
+/* True when 'cache' is an allowed tracked expiry for the hash: not later than the exact earliest field expiry, or not
+ * later than the re-queue delay from now. The second clause accepts a hash re-queued by the FIELDS active expire job,
+ * whose cache is later than its minimum. */
 bool hfeIndexCacheAllowed(robj *o, long long cache) {
-    return cache <= hashTypeGetEarliestExpiry(o);
+    return cache <= hashTypeGetExactEarliestExpiry(o) || cache <= server.mstime + ACTIVE_EXPIRE_REQUEUE_MS;
 }
 
 /* For hash keys, updates the tracking after a write to a hash that had or has volatile fields.
@@ -645,11 +647,6 @@ bool dbIndexRemove(serverDb *db, robj *o, long long tracked) {
     return removed;
 }
 
-/* Delete a key, value, and associated expiration entry if any, from the DB */
-int dbSyncDelete(serverDb *db, robj *key) {
-    return dbGenericDelete(db, key, 0, DB_FLAG_KEY_DELETED);
-}
-
 /* Keep the hash in the kvstore but out of the index, for a hash the caller has just popped from the index. */
 void dbIndexMarkNotIndexed(serverDb *db, robj *o) {
     serverAssert(objectGetKey(o) && hashTypeHasVolatileFields(o));
@@ -664,6 +661,11 @@ void dbIndexReplaceReallocated(serverDb *db, robj *oldo, robj *newo, long long t
     if (tracked == VOLATILE_TRACKED_NOT_INDEXED || oldo == newo) return;
     bool updated = hfeIndexUpdate(db->volatile_items_by_expiry, oldo, newo, tracked, tracked);
     serverAssert(updated);
+}
+
+/* Delete a key, value, and associated expiration entry if any, from the DB */
+int dbSyncDelete(serverDb *db, robj *key) {
+    return dbGenericDelete(db, key, 0, DB_FLAG_KEY_DELETED);
 }
 
 /* Delete a key, value, and associated expiration entry if any, from the DB. If
@@ -724,7 +726,7 @@ robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o) {
  *
  * Should be called whenever the database is emptied or reinitialized. */
 void resetDbExpiryState(serverDb *db) {
-    memset(db->expiry, 0, sizeof(db->expiry));
+    memset(&db->expiry, 0, sizeof(db->expiry));
 }
 
 /* Remove all keys from the database(s) structure. The dbarray argument
@@ -1924,7 +1926,7 @@ void scanDatabaseForDeletedKeys(serverDb *emptied, serverDb *replaced_with) {
  * metadata such as the average TTL (for stats) and the active
  * expiry scan cursor. */
 static void copyDbExpiry(serverDb *target, const serverDb *source) {
-    memcpy(target->expiry, source->expiry, sizeof(target->expiry));
+    memcpy(&target->expiry, &source->expiry, sizeof(target->expiry));
 }
 
 /* Swap two databases at runtime so that all clients will magically see
@@ -2302,14 +2304,16 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
         exitExecutionUnit();
         postExecutionUnitOperations();
         /* A post job may have deleted the key, which frees o, or replaced its value, which may
-         * change its type in place. Look the key up by name while keyobj still holds it. Compare
-         * the pointers first, and read o only when it is still the live hash of this key. */
+         * change its type in place. A hash-for-hash swap keeps the same robj and type, so the
+         * loop goes on and reclaims fields of the new value. Look the key up by name while keyobj
+         * still holds it. Compare the pointers first, and read o only when it is still the live
+         * hash of this key. */
         robj *cur = dbFindWithDictIndex(db, objectGetVal(keyobj), didx);
         decrRefCount(keyobj);
 
         total_expired += expired;
         max_entries -= expired;
-        /* Stop if key was deleted by this batch, or replaced by a post job. */
+        /* Stop if key was deleted by this batch, or replaced by another object or a non-hash. */
         if (deleteKey || cur != o || objectGetType(cur) != OBJ_HASH) break;
     }
     return total_expired;

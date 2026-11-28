@@ -21,6 +21,8 @@
  * pointer. The struct is defined in hfe_index.c. Entries are robj pointers. */
 typedef struct hfeIndex hfeIndex;
 
+/* Called by hfeIndexPopDue() for each hash it removes. Returns 1 to count the hash as popped. */
+typedef int (*hfeIndexPopFunc)(robj *o, void *ctx);
 /* Called by hfeIndexIterate() for each hash. Returns false to stop the walk. */
 typedef bool (*hfeIndexVisitFunc)(robj *o, void *ctx);
 
@@ -43,6 +45,16 @@ bool hfeIndexRemove(hfeIndex *idx, robj *o, long long tracked);
  * or replaces the pointer after a realloc or a defrag move ('oldo' != 'newo', equal expiries). 'old_expiry' is the
  * bound the entry was filed under, and 'oldo' is never dereferenced. Returns false when the entry is not found. */
 bool hfeIndexUpdate(hfeIndex *idx, robj *oldo, robj *newo, long long old_expiry, long long new_expiry);
+
+/* The expire pass's front read and removal. When the front of the index, as the index's estimate (hfeIndexEarliestPossible),
+ * is later than 'now', or the index is empty, returns 0. Otherwise removes up to 'max_count' hashes that may be due at
+ * 'now' and calls 'fn' for each, without touching the index from 'fn'. Returns the number of hashes 'fn' counted.
+ * The removed hashes keep their cache, and the caller marks them not indexed. */
+size_t hfeIndexPopDue(hfeIndex *idx, hfeIndexPopFunc fn, mstime_t now, size_t max_count, void *ctx);
+
+/* The index's estimate of its earliest expiry, as vsetEstimatedEarliestExpiry reads it. The index must not be empty:
+ * the function asserts it. */
+long long hfeIndexEarliestPossible(hfeIndex *idx);
 
 /* The entry count and the memory of the index, in one call. Either output may be NULL. */
 void hfeIndexStats(hfeIndex *idx, size_t *entries, size_t *bytes);
