@@ -753,11 +753,14 @@ TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
 }
 
 /* Scenario 11, RAX shrink: a hashtable hash with 150 volatile fields has a RAX
- * field vset of two buckets, and the index cache is the first bucket end. Removing
- * the 50 far fields leaves one bucket, so the vset estimate becomes the exact
- * minimum of the near fields. The track after the removal must move the entry
- * to that minimum. The expiries are not aligned to the bucket end. */
-TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
+ * field vset of two buckets more than one window apart, so the index files it
+ * under the exact minimum of the near fields. The near fields are added after
+ * the far ones, in descending expiry order, so the near bucket vector is not
+ * sorted. Removing the far fields shrinks the RAX to that vector, and the vset
+ * must sort it, or its first entry (not the minimum) becomes the estimate. The
+ * track after the removal must keep the entry at the minimum. The expiries are
+ * not aligned to the bucket end. */
+TEST_F(HfeIndexTest, TrackRaxShrinkKeepsExactMinimum) {
     /* Anchor the expiries to a multiple of 8192 ms (VOLATILESET_BUCKET_INTERVAL_MAX,
      * src/vset.c:723), so the bucket layout does not depend on the wall clock.
      * The base stays in the future. The +7 and +3 offsets keep the expiries off
@@ -767,13 +770,13 @@ TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
     bool expired = false;
     char name[32];
     robj *o = createHashObject();
-    for (int i = 0; i < 100; i++) {
-        snprintf(name, sizeof(name), "n%d", i);
-        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 100000 + i * 13 + 7, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
-    }
     for (int i = 0; i < 50; i++) {
         snprintf(name, sizeof(name), "f%d", i);
         hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 900000 + i * 17 + 3, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    }
+    for (int i = 99; i >= 0; i--) {
+        snprintf(name, sizeof(name), "n%d", i);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 100000 + i * 13 + 7, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     }
     if (objectGetEncoding(o) != OBJ_ENCODING_HASHTABLE) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
     o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
@@ -781,11 +784,11 @@ TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
 
     dbIndexTrack(db, o);
     ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
-    long long bucket_end = hashTypeGetTrackedExpiry(o);
     long long minimum = now + 100007;
-    /* Precondition: the tracked bucket ends after the minimum, so the shrink
-     * has to move the tracked expiry earlier for the test to pass. */
-    ASSERT_LT(minimum, bucket_end);
+    /* The far bucket is more than one window after the near one, so the
+     * lower bound is the near bucket minimum. */
+    ASSERT_EQ(hashTypeGetEarliestExpiry(o), minimum);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), minimum);
     expectCheckOk();
 
     for (int i = 0; i < 50; i++) {
@@ -798,7 +801,6 @@ TEST_F(HfeIndexTest, TrackRaxShrinkRepositionsToExactMinimum) {
 
     EXPECT_EQ(hashTypeGetEarliestExpiry(o), minimum);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), minimum);
-    EXPECT_LT(minimum, bucket_end);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
     expectCheckOk();
 }

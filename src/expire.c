@@ -166,7 +166,7 @@ static long long fieldExpireIndexGetExpiry(const void *entry) {
 /* True when the front of the DB's index is due. An empty index has no front. */
 static bool fieldExpireIndexFrontIsDue(serverDb *db, mstime_t now) {
     if (!db || !vsetIsValid(&db->volatile_items_by_expiry) || vsetIsEmpty(&db->volatile_items_by_expiry)) return false;
-    return vsetEstimatedEarliestExpiry(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry) <= now;
+    return vsetEarliestPossibleExpiry(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry) <= now;
 }
 
 /* Re-inserts the hashes held out of the index during a pass (see activeExpireFieldsDb) and frees the names. A

@@ -5744,6 +5744,18 @@ proc hfe_index_setup_enc {r enc} {
     }
 }
 
+proc hfe_index_fill {r prefix n ttl} {
+    # Pipeline n one-field hashes whose field expires in ttl ms.
+    set rd [valkey_deferring_client]
+    for {set i 0} {$i < $n} {incr i} {
+        $rd hsetex $prefix:$i PX $ttl FIELDS 1 f v
+    }
+    for {set i 0} {$i < $n} {incr i} {
+        $rd read
+    }
+    $rd close
+}
+
 start_server {tags {"hashexpire external:skip"}} {
     test {HFE index: HSETEX with a TTL adds the hash to the index} {
         r flushall
@@ -5884,6 +5896,35 @@ start_server {tags {"hashexpire external:skip"}} {
         hfe_index_ok r
         assert_morethan [r httl h FIELDS 1 f1] 0
         r config set appendonly no
+    }
+
+    test {HFE index: due fields among far-future hashes are reclaimed after DEBUG RELOAD, FLUSHDB ASYNC and SWAPDB} {
+        # 100 hashes due in 1s among 10000 due in 24h. Sampling in keyspace
+        # order needs about a minute to visit them all; the index finds the
+        # due ones first, so each wait (6s, 5s after the expiry) is enough.
+        set far 10000
+        foreach op {reload flushdb swapdb} {
+            r flushall
+            hfe_index_fill r far $far 86400000
+            hfe_index_fill r due 100 1000
+            switch $op {
+                reload {r debug reload}
+                flushdb {
+                    # Flush and refill, so the due hashes join a new index.
+                    r flushdb async
+                    hfe_index_fill r far $far 86400000
+                    hfe_index_fill r due 100 1000
+                }
+                swapdb {r swapdb 9 10; r select 10}
+            }
+            wait_for_condition 60 100 {
+                [r dbsize] == $far
+            } else {
+                fail "After $op, [expr {[r dbsize] - $far}] of 100 due hashes are not reclaimed"
+            }
+            assert_morethan [r httl far:0 FIELDS 1 f] 0
+            r select 9
+        }
     }
 }
 
