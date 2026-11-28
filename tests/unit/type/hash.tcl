@@ -1244,3 +1244,24 @@ start_server {config "minimal.conf" tags {"hash" "external:skip"} overrides {io-
         }
     }
 }
+
+start_server {tags {"hash needs:debug"}} {
+    # Returns the reply of DEBUG HFE-INDEX-CHECK, or the error text, so that a
+    # failure is reported as an assertion and not as a test exception.
+    proc hfe_index_check {} {
+        if {[catch {r debug hfe-index-check} res]} {
+            return "ERROR: $res"
+        }
+        return $res
+    }
+
+    test {DEBUG HFE-INDEX-CHECK reports a volatile hash that is not in the index} {
+        # Scenario 3 of the index step: no write path feeds the per-DB index yet,
+        # so a hash that gets a volatile field through HEXPIRE is reported.
+        # The write-hook step must change this expectation.
+        r flushall
+        r hset vh f1 v1 f2 v2
+        assert_equal {1} [r hexpire vh 1000 FIELDS 1 f1]
+        assert_match {*HFE-INDEX-CHECK*not in the index*} [hfe_index_check]
+    }
+}

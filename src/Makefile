@@ -639,6 +639,7 @@ ENGINE_SERVER_OBJ = \
     valkey_strtod.o \
     vector.o \
     vset.o \
+    hfe_index.o \
     ziplist.o \
     zipmap.o \
     zmalloc.o \
