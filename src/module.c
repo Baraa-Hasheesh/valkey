@@ -5654,6 +5654,9 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
     }
     if (key->value == NULL) moduleCreateEmptyKey(key, VALKEYMODULE_KEYTYPE_HASH);
 
+    /* Read the index state before the write, a listpack loses its cache with its header on the last volatile field. */
+    bool had_volatile = hashTypeHasVolatileFields(key->value);
+    long long tracked_before = had_volatile ? hashTypeGetTrackedExpiry(key->value) : VOLATILE_TRACKED_NOT_INDEXED;
     int count = 0;
     va_start(ap, flags);
     while (1) {
@@ -5703,7 +5706,7 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
             decrRefCount(field);
         }
     }
-    dbUpdateObjectWithVolatileItemsTracking(key->db, key->value);
+    dbUpdateObjectWithVolatileItemsTracking(key->db, key->value, had_volatile, tracked_before);
     va_end(ap);
     moduleDelKeyIfEmpty(key);
     if (count == 0) errno = ENOENT;

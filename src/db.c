@@ -183,15 +183,17 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
     return o;
 }
 
-/* For hash keys, checks if they contain volatile items and updates tracking accordingly.
- * Always accesses the tracking kvstore, even if the tracking state doesn't change. */
-void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o) {
-    if (objectGetType(o) == OBJ_HASH) {
-        if (hashTypeHasVolatileFields(o)) {
-            dbTrackKeyWithVolatileItems(db, o);
-        } else {
-            dbUntrackKeyWithVolatileItems(db, o);
-        }
+/* For hash keys, updates the tracking after a write that may have changed whether the hash has volatile fields.
+ * 'had_volatile' and 'tracked_before' are read by the caller before the write, since a listpack loses its cache
+ * together with its header when the last volatile field goes. Does nothing when there is no transition. */
+void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o, bool had_volatile, long long tracked_before) {
+    if (objectGetType(o) != OBJ_HASH) return;
+    bool has_volatile = hashTypeHasVolatileFields(o);
+    if (has_volatile && !had_volatile) {
+        dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+    } else if (!has_volatile && had_volatile) {
+        bool removed = dbIndexRemove(db, o, tracked_before);
+        serverAssert(removed);
     }
 }
 
@@ -504,6 +506,8 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         hotkeysRecordDelete(key, db->id, flags);
 
         robj *val = *ref;
+        /* Read the index cache before anything can change the hash, see dbIndexRemove(). */
+        long long tracked = objectGetType(val) == OBJ_HASH ? hashTypeGetTrackedExpiry(val) : VOLATILE_TRACKED_NOT_INDEXED;
         /* VM_StringDMA may call dbUnshareStringValue which may free val, so we
          * need to incr to retain val */
         incrRefCount(val);
@@ -528,7 +532,8 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
 
         /* If deleting a hash object, un-track it from the volatile items tracking if it contains volatile items.*/
         if (objectGetType(val) == OBJ_HASH && hashTypeHasVolatileFields(val)) {
-            dbUntrackKeyWithVolatileItems(db, val);
+            bool removed = dbIndexRemove(db, val, tracked);
+            serverAssert(removed);
         }
 
         if (async) {
@@ -553,20 +558,15 @@ int dbGenericDelete(serverDb *db, robj *key, int async, int flags) {
     return dbGenericDeleteWithDictIndex(db, key, async, flags, dict_index);
 }
 
-/* Add a key with volatile items to the tracking kvstore. */
+/* Add a hash with volatile fields to the index. A value that is being added is not in this DB's index, so a set
+ * cache can only be stale (a copy or a restored object), and is reset first. */
 void dbTrackKeyWithVolatileItems(serverDb *db, robj *o) {
     serverAssert(objectGetKey(o));
     if (objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields(o)) {
-        int dict_index = getKVStoreIndexForKey(objectGetKey(o));
-        kvstoreHashtableAdd(db->keys_with_volatile_items, dict_index, o);
+        if (hashTypeGetTrackedExpiry(o) != VOLATILE_TRACKED_NOT_INDEXED)
+            hashTypeSetTrackedExpiry(o, VOLATILE_TRACKED_NOT_INDEXED);
+        dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
     }
-}
-
-/* Delete a key from the keys with volatile entries tracking kvstore */
-void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o) {
-    serverAssert(objectGetKey(o));
-    int dict_index = getKVStoreIndexForKey(objectGetKey(o));
-    kvstoreHashtableDelete(db->keys_with_volatile_items, dict_index, objectGetKey(o));
 }
 
 /* The entry points to the per-DB index of hashes with volatile fields (hfe_index.h). They own the kvstore membership
@@ -2226,12 +2226,15 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
         /* Process in batches to avoid large stack allocations. */
         unsigned long batch_size = max_entries > EXPIRE_BULK_LIMIT ? EXPIRE_BULK_LIMIT : max_entries;
         robj *entries[EXPIRE_BULK_LIMIT];
+        /* Read the cache before the delete, a listpack loses it with its header on the last volatile field. */
+        long long tracked_before = hashTypeGetTrackedExpiry(o);
         size_t expired = hashTypeDeleteExpiredFields(o, now, batch_size, entries);
         if (expired == 0) break;
 
         /* Clean up volatile set if no more volatile fields remain */
         if (!hashTypeHasVolatileFields(o)) {
-            dbUntrackKeyWithVolatileItems(db, o);
+            bool removed = dbIndexRemove(db, o, tracked_before);
+            serverAssert(removed);
         }
 
         /* Check if key is now empty after removing expired fields */
@@ -2249,7 +2252,6 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", keyobj, db->id);
             server.dirty++;
         } else {
-            if (!hashTypeHasVolatileFields(o)) dbUntrackKeyWithVolatileItems(db, o);
             server.dirty += (long long)expired;
         }
         signalModifiedKey(NULL, db, keyobj);
