@@ -3874,6 +3874,12 @@ robj *hashTypeGetValueObject(robj *o, sds field);
 int hashTypeSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten);
 robj *hashTypeDup(robj *o);
 bool hashTypeHasVolatileFields(robj *o);
+/* Tracked-expiry cache value meaning "the hash is not in the per-DB index". */
+#define VOLATILE_TRACKED_NOT_INDEXED (-1)
+/* Delay before a hash with expired fields left over by a bounded pass is requeued. */
+#define ACTIVE_EXPIRE_REQUEUE_MS 1000
+long long hashTypeGetTrackedExpiry(robj *o);
+void hashTypeSetTrackedExpiry(robj *o, long long expiry);
 int hashTypeUpdateAsStringRef(robj *o, sds field, const char *buf, size_t len);
 bool hashTypeHasStringRef(robj *o, sds field);
 
