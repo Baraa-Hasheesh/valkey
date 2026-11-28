@@ -747,7 +747,7 @@ robj *dbUnshareStringValue(serverDb *db, robj *key, robj *o) {
  *
  * Should be called whenever the database is emptied or reinitialized. */
 void resetDbExpiryState(serverDb *db) {
-    memset(db->expiry, 0, sizeof(db->expiry));
+    memset(&db->expiry, 0, sizeof(db->expiry));
 }
 
 /* Remove all keys from the database(s) structure. The dbarray argument
@@ -1939,7 +1939,7 @@ void scanDatabaseForDeletedKeys(serverDb *emptied, serverDb *replaced_with) {
  * metadata such as the average TTL (for stats) and the active
  * expiry scan cursor. */
 static void copyDbExpiry(serverDb *target, const serverDb *source) {
-    memcpy(target->expiry, source->expiry, sizeof(target->expiry));
+    memcpy(&target->expiry, &source->expiry, sizeof(target->expiry));
 }
 
 /* Swap two databases at runtime so that all clients will magically see
@@ -2321,14 +2321,16 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
         exitExecutionUnit();
         postExecutionUnitOperations();
         /* A post job may have deleted the key, which frees o, or replaced its value, which may
-         * change its type in place. Look the key up by name while keyobj still holds it. Compare
-         * the pointers first, and read o only when it is still the live hash of this key. */
+         * change its type in place. A hash-for-hash swap keeps the same robj and type, so the
+         * loop goes on and reclaims fields of the new value. Look the key up by name while keyobj
+         * still holds it. Compare the pointers first, and read o only when it is still the live
+         * hash of this key. */
         robj *cur = dbFindWithDictIndex(db, objectGetVal(keyobj), didx);
         decrRefCount(keyobj);
 
         total_expired += expired;
         max_entries -= expired;
-        /* Stop if key was deleted by this batch, or replaced by a post job. */
+        /* Stop if key was deleted by this batch, or replaced by another object or a non-hash. */
         if (deleteKey || cur != o || objectGetType(cur) != OBJ_HASH) break;
     }
     return total_expired;

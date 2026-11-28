@@ -503,7 +503,7 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
 
             /* If there is nothing to expire try next DB ASAP. */
             if ((num = kvstoreSize(kvs)) == 0) {
-                db->expiry[jobType].avg_ttl = 0;
+                db->expiry.avg_ttl = 0;
                 break;
             }
             data.now = server.mstime;
@@ -531,11 +531,11 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
             int origin_ttl_samples = data.ttl_samples;
 
             while (data.sampled < num && checked_buckets < max_buckets) {
-                unsigned long cursor = db->expiry[jobType].cursor;
+                unsigned long cursor = db->expiry.cursor;
                 cursor = kvstoreScan(kvs, cursor, -1, -1, scan_cb,
                                      expireShouldSkipTableForSamplingCb, &data);
-                db->expiry[jobType].cursor = cursor;
-                if (db->expiry[jobType].cursor == 0) {
+                db->expiry.cursor = cursor;
+                if (db->expiry.cursor == 0) {
                     db_done = 1;
                     break;
                 }
@@ -570,8 +570,8 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                     /* Do a simple running average with a few samples.
                      * We just use the current estimate with a weight of 2%
                      * and the previous estimate with a weight of 98%. */
-                    if (db->expiry[jobType].avg_ttl == 0) {
-                        db->expiry[jobType].avg_ttl = avg_ttl;
+                    if (db->expiry.avg_ttl == 0) {
+                        db->expiry.avg_ttl = avg_ttl;
                     } else {
                         /* The origin code is as follow.
                          * for (int i = 0; i < update_avg_ttl_times; i++) {
@@ -585,7 +585,7 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                          *             = avg_ttl +  (db->avg_ttl - avg_ttl) * pow(0.98, update_avg_ttl_times)
                          * Notice that update_avg_ttl_times is between 1 and 16, we use a constant table
                          * to accelerate the calculation of pow(0.98, update_avg_ttl_times).*/
-                        db->expiry[jobType].avg_ttl = avg_ttl + (db->expiry[jobType].avg_ttl - avg_ttl) * avg_ttl_factor[update_avg_ttl_times - 1];
+                        db->expiry.avg_ttl = avg_ttl + (db->expiry.avg_ttl - avg_ttl) * avg_ttl_factor[update_avg_ttl_times - 1];
                     }
                     update_avg_ttl_times = 0;
                     data.ttl_sum = 0;

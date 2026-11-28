@@ -227,3 +227,68 @@ start_server {tags {"hashexpire external:skip slow"}} {
         assert_equal OK [r debug hfe-index-check]
     }
 }
+
+start_server {tags {"hashexpire external:skip slow"}} {
+    test {FIELDS reclaim: random-order expiries in one window do not rewalk the straddling bucket} {
+        # 200 hashes due at the same ms make the index bucket of one 8192 ms window
+        # a hashtable, and 100000 more hashes due across the rest of that window, in
+        # random order, join it. Once the window starts, the bucket holds due and
+        # non-due hashes. Reclaiming them must cost about the number of hashes. If
+        # every pop walks the non-due entries of the bucket again, the expire cycle
+        # runs at its time cap for the whole window instead.
+        if {$::valgrind} {
+            # The CPU bound below does not hold under valgrind.
+            return
+        }
+        r flushall
+        r config set hash-max-listpack-entries 128
+        set n 100000
+        set early 200
+        # The window starts after every write is in, so nothing is due during setup.
+        set end [expr {(([clock milliseconds] + 20000) / 8192) * 8192 + 8192}]
+        set start [expr {$end - 8192}]
+        set rd [valkey_deferring_client]
+        for {set i 0} {$i < $early} {incr i} {
+            $rd hset w:e$i f v keep k
+            $rd hpexpireat w:e$i [expr {$end - 5}] FIELDS 1 f
+        }
+        for {set i 0} {$i < $early} {incr i} {
+            $rd read
+            $rd read
+        }
+        # 48271 is coprime with n, so i -> i * 48271 mod n visits every slot once,
+        # in an order unrelated to the expiry.
+        set batch 1000
+        for {set base 0} {$base < $n} {incr base $batch} {
+            for {set i $base} {$i < $base + $batch} {incr i} {
+                set j [expr {($i * 48271) % $n}]
+                $rd hset w:$i f v keep k
+                $rd hpexpireat w:$i [expr {$start + 2 + ($j * (8192 - 30)) / $n}] FIELDS 1 f
+            }
+            for {set i $base} {$i < $base + $batch} {incr i} {
+                $rd read
+                $rd read
+            }
+        }
+        $rd close
+        if {[clock milliseconds] >= $start} {
+            fail "Setup ran past the window start"
+        }
+        set cpu_before [s expire_cycle_cpu_milliseconds]
+        set cap_before [s expired_time_cap_reached_count]
+        set fields_before [s expired_fields]
+        set total [expr {$n + $early}]
+        wait_for_condition 400 100 {
+            [s expired_fields] - $fields_before == $total
+        } else {
+            fail "Fields of one window were not all reclaimed, [expr {[s expired_fields] - $fields_before}] of $total"
+        }
+        set cpu [expr {[s expire_cycle_cpu_milliseconds] - $cpu_before}]
+        set caps [expr {[s expired_time_cap_reached_count] - $cap_before}]
+        puts "FIELDS straddle diag: n=$total cycle_cpu=$cpu ms cap_hits=$caps"
+        assert_equal $total [r dbsize]
+        # Base reclaims these 100200 fields with about 125 ms of expire CPU and no
+        # time cap. A rewalk of the bucket costs about 1750 ms.
+        assert_lessthan $cpu 600
+    }
+}

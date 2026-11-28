@@ -1588,3 +1588,96 @@ TEST_F(VsetTest, TestVsetHtBucketMinLowersOnInPlaceUpdate) {
         mockFreeEntry(entries[i]);
     }
 }
+
+/* Straddling HT front, window started (now is in the window, before its end).
+ * 200 entries are due at STRADDLE_DUE and 1000 are due later at STRADDLE_FUTURE.
+ * All 1200 are in one 16 ms bin, so the child is a HT bucket that holds due and
+ * non-due entries. Calls with max_count 1 at STRADDLE_NOW each remove at most one
+ * due entry and stop early, so the next call walks the non-due entries again. A
+ * fix that does not rewalk them on every call keeps the getter total near n. A
+ * fix that removes nothing before the window end also passes. The removal count
+ * during the window is therefore not asserted, only the total after the window
+ * end, and that nothing is removed early. */
+TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontRepeatedDueCallsBoundedWalk) {
+    vset set;
+    vsetInit(&set);
+    const int n_due = 200;
+    const int n_later = 1000;
+    const int n = n_due + n_later;
+    mock_entry *entries[1200];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "rw_due", n_due, STRADDLE_DUE);
+    straddle_add(&set, entries, &idx, "rw_later", n_later, STRADDLE_FUTURE);
+    ASSERT_EQ(vsetSize(&set), (size_t)n);
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    /* The window of STRADDLE_NOW ends at 24576, so it is still open here. */
+    long long now = STRADDLE_NOW;
+    size_t removed = 0;
+    straddle_reset();
+    straddle_getter_calls = 0;
+    for (int iter = 0; iter < 400 && removed < (size_t)n_due; iter++) {
+        removed += vsetRemoveExpired(&set, straddle_counting_get_expiry, straddle_collect_expire, now, 1, &now);
+    }
+    const long long loop_calls = straddle_getter_calls;
+    ASSERT_EQ(straddle_removed_bad, 0);
+    /* Head makes far more getter calls here than the bound of 5 * n. */
+    ASSERT_LT(loop_calls, 5LL * n);
+
+    /* At the window end every remaining entry is due. Drain them all. */
+    now = 24576LL;
+    for (int k = 0; k < 10 && !vsetIsEmpty(&set); k++) {
+        removed += vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 100000, &now);
+    }
+    ASSERT_EQ(removed, (size_t)n);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_TRUE(vsetIsEmpty(&set));
+
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}
+
+/* Straddling HT child larger than VSET_STRADDLE_WALK_MIN_SIZE (2048), with its
+ * earliest entry overdue by more than VSET_STRADDLE_WALK_SLACK (1024 ms), so the
+ * walk is not gated. The window [16384, 24576) straddles now = 20000. Calls with
+ * max_count 1 each remove at most one due entry. A fix must not re-walk all the
+ * non-due entries on every call: the getter total stays under 5 * n. The test
+ * does not assert how many entries are removed during the window, and nothing
+ * may be removed before its expiry. */
+TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontLargeChildRepeatedDueCalls) {
+    vset set;
+    vsetInit(&set);
+    const int n_due = 2100;
+    const int n_later = 50;
+    const int n = n_due + n_later;
+    mock_entry *entries[2200];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "lg_due", n_due, 16400LL);
+    straddle_add(&set, entries, &idx, "lg_later", n_later, 23000LL);
+    ASSERT_EQ(vsetSize(&set), (size_t)n);
+    ASSERT_TRUE(vsetIsValid(&set));
+
+    long long now = 20000LL;
+    size_t removed = 0;
+    straddle_reset();
+    straddle_getter_calls = 0;
+    for (int iter = 0; iter < n + 10 && removed < (size_t)n_due; iter++) {
+        removed += vsetRemoveExpired(&set, straddle_counting_get_expiry, straddle_collect_expire, now, 1, &now);
+    }
+    const long long loop_calls = straddle_getter_calls;
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_EQ(removed, (size_t)n_due);
+    ASSERT_LT(loop_calls, 5LL * n);
+    ASSERT_EQ(vsetSize(&set), (size_t)n_later);
+
+    /* At the window end the remaining entries are due. Drain them all. */
+    now = 24576LL;
+    straddle_reset();
+    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 100000, &now);
+    ASSERT_EQ(removed, (size_t)n_later);
+    ASSERT_EQ(straddle_removed_bad, 0);
+    ASSERT_TRUE(vsetIsEmpty(&set));
+
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}

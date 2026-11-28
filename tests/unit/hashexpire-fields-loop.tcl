@@ -185,8 +185,8 @@ start_server {tags {"hashexpire external:skip"}} {
 }
 
 # Round 2: the FIELDS loop counters from DEBUG HFE-FIELDS-STATS (C1). The reply is a
-# map of visited, requeued, and fast_cycles, all monotonic since startup. These tests
-# fail until C1 is merged.
+# map of visited, requeued, and fast_cycles, monotonic since startup or the last
+# CONFIG RESETSTAT. These tests fail until C1 is merged.
 proc fields_loop_stats {r} {
     if {[catch {$r debug hfe-fields-stats} res]} {
         fail "DEBUG HFE-FIELDS-STATS is not available: $res"
@@ -277,6 +277,32 @@ start_server {tags {"hashexpire external:skip"}} {
             fail "Due listpack hashes were held back by the hashtable estimate"
         }
         assert_equal 3 [r hlen h]
+        fields_loop_index_ok r
+    }
+
+    test {FIELDS loop: CONFIG RESETSTAT clears the loop counters} {
+        # P25. RESETSTAT must clear visited, requeued and fast_cycles, and the
+        # expired_fields counter. Wait until every due field is gone first, so no
+        # cycle can bump the counters between RESETSTAT and the reads.
+        r flushall
+        r config set hash-max-listpack-entries 128
+        r debug set-active-expire 1
+        for {set i 0} {$i < 20} {incr i} {
+            r hsetex rs:$i PX 100 FIELDS 1 f v
+        }
+        wait_for_condition 100 100 {
+            [count_existing rs: 20] == 0
+        } else {
+            fail "Due fields were not reclaimed"
+        }
+        assert {[dict get [fields_loop_stats r] visited] > 0}
+        assert {[s expired_fields] > 0}
+        r config resetstat
+        set st [fields_loop_stats r]
+        assert_equal 0 [dict get $st visited]
+        assert_equal 0 [dict get $st requeued]
+        assert_equal 0 [dict get $st fast_cycles]
+        assert_equal 0 [s expired_fields]
         fields_loop_index_ok r
     }
 }

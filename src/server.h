@@ -991,8 +991,8 @@ typedef struct serverDb {
     int id;                               /* Database ID */
     struct {
         long long avg_ttl;    /* Average TTL, just for stats */
-        unsigned long cursor; /* Cursor of the active expire cycle. */
-    } expiry[ACTIVE_EXPIRY_TYPE_COUNT];
+        unsigned long cursor; /* Cursor of the active expire cycle (keys only, the FIELDS job walks the HFE index). */
+    } expiry;
 } serverDb;
 
 /* forward declaration for functions ctx */
