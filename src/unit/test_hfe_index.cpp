@@ -19,6 +19,22 @@ extern "C" {
 #define HFE_IDX_SLACK 5000LL
 #define HFE_IDX_SWEEP_N 10000
 
+/* hashTypeDelete and objectSetKeyAndExpire copy what they keep, so the caller
+ * frees the sds it passes. */
+static bool hashTypeDeleteName(robj *o, const char *name) {
+    sds field = sdsnew(name);
+    bool deleted = hashTypeDelete(o, field);
+    sdsfree(field);
+    return deleted;
+}
+
+static robj *objectSetKeyNameAndExpire(robj *o, const char *name, long long expire) {
+    sds key = sdsnew(name);
+    o = objectSetKeyAndExpire(o, key, expire);
+    sdsfree(key);
+    return o;
+}
+
 class HfeIndexTest : public ::testing::Test {
   protected:
     size_t saved_entries;
@@ -67,10 +83,10 @@ class HfeIndexTest : public ::testing::Test {
     robj *newHash(const char *key, bool as_hashtable) {
         robj *o = createHashObject();
         bool expired = false;
-        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
-        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + HFE_IDX_TTL, HASH_SET_COPY, &expired);
+        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + HFE_IDX_TTL, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
         if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-        o = objectSetKeyAndExpire(o, sdsnew(key), EXPIRY_NONE);
+        o = objectSetKeyNameAndExpire(o, key, EXPIRY_NONE);
         objs[nobjs++] = o;
         return o;
     }
@@ -81,11 +97,11 @@ class HfeIndexTest : public ::testing::Test {
     robj *newAnchoredHash(const char *key, long long t, bool as_hashtable) {
         robj *o = createHashObject();
         bool expired = false;
-        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
-        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_COPY, &expired);
-        hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 200000, HASH_SET_COPY, &expired);
+        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 200000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
         if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-        o = objectSetKeyAndExpire(o, sdsnew(key), EXPIRY_NONE);
+        o = objectSetKeyNameAndExpire(o, key, EXPIRY_NONE);
         objs[nobjs++] = o;
         return o;
     }
@@ -216,7 +232,7 @@ TEST_F(HfeIndexTest, TrackAfterEarlierMoveUpdatesCache) {
     dbIndexTrack(db, o);
     long long now = mstime();
     bool expired = false;
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), now + 30000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), now + 30000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbIndexTrack(db, o);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
     long long tracked = hashTypeGetTrackedExpiry(o);
@@ -234,10 +250,10 @@ TEST_F(HfeIndexTest, TrackEarlierMoveFilesEntryFirst) {
     dbIndexTrack(db, a);
     robj *b = newHash("hB", false);
     bool expired = false;
-    hashTypeSet(b, sdsnew("f1"), sdsnew("v1"), mstime() + 90000, HASH_SET_COPY, &expired);
+    hashTypeSet(b, sdsnew("f1"), sdsnew("v1"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbIndexTrack(db, b);
     ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 2u);
-    hashTypeSet(b, sdsnew("f1"), sdsnew("v1"), mstime() + 30000, HASH_SET_COPY, &expired);
+    hashTypeSet(b, sdsnew("f1"), sdsnew("v1"), mstime() + 30000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbIndexTrack(db, b);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 2u);
 
@@ -258,7 +274,7 @@ TEST_F(HfeIndexTest, TrackAfterLaterMoveKeepsCache) {
     dbIndexTrack(db, o);
     long long before = hashTypeGetTrackedExpiry(o);
     bool expired = false;
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + 90000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbIndexTrack(db, o);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), before);
@@ -270,13 +286,13 @@ TEST_F(HfeIndexTest, TrackAfterLaterMoveKeepsCache) {
 TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldListpack) {
     robj *o = newHash("h1", false);
     bool expired = false;
-    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbIndexTrack(db, o);
     ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
 
-    EXPECT_TRUE(hashTypeDelete(o, sdsnew("f1")));
+    EXPECT_TRUE(hashTypeDeleteName(o, "f1"));
     long long tracked = hashTypeGetTrackedExpiry(o);
-    EXPECT_TRUE(hashTypeDelete(o, sdsnew("f2")));
+    EXPECT_TRUE(hashTypeDeleteName(o, "f2"));
     EXPECT_FALSE(hashTypeHasVolatileFields(o));
     EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
 
@@ -291,13 +307,13 @@ TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldListpack) {
 TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldHashtable) {
     robj *o = newHash("h1", true);
     bool expired = false;
-    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbIndexTrack(db, o);
     ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
 
-    EXPECT_TRUE(hashTypeDelete(o, sdsnew("f1")));
+    EXPECT_TRUE(hashTypeDeleteName(o, "f1"));
     long long tracked = hashTypeGetTrackedExpiry(o);
-    EXPECT_TRUE(hashTypeDelete(o, sdsnew("f2")));
+    EXPECT_TRUE(hashTypeDeleteName(o, "f2"));
     EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
 
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
@@ -313,7 +329,7 @@ TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldHashtable) {
 TEST_F(HfeIndexTest, UntrackWithVolatileFieldsLeftWritesSentinel) {
     robj *o = newHash("h1", true);
     bool expired = false;
-    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbIndexTrack(db, o);
     long long tracked = hashTypeGetTrackedExpiry(o);
     ASSERT_NE(tracked, VOLATILE_TRACKED_NOT_INDEXED);
@@ -369,12 +385,12 @@ TEST_F(HfeIndexTest, TrackAgainAfterLosingVolatileFields) {
     robj *o = newHash("h1", true);
     dbIndexTrack(db, o);
     long long tracked = hashTypeGetTrackedExpiry(o);
-    EXPECT_TRUE(hashTypeDelete(o, sdsnew("f1")));
+    EXPECT_TRUE(hashTypeDeleteName(o, "f1"));
     EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
     ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
 
     bool expired = false;
-    hashTypeSet(o, sdsnew("f3"), sdsnew("v3"), mstime() + HFE_IDX_TTL, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f3"), sdsnew("v3"), mstime() + HFE_IDX_TTL, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbIndexTrack(db, o);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
     EXPECT_NE(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
@@ -406,8 +422,8 @@ TEST_F(HfeIndexTest, CheckReportsVolatileHashAtSentinel) {
 TEST_F(HfeIndexTest, CheckAcceptsNonVolatileHashWithSentinel) {
     robj *o = createHashObject();
     bool expired = false;
-    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
-    o = objectSetKeyAndExpire(o, sdsnew("h1"), EXPIRY_NONE);
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
     objs[nobjs++] = o;
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
     kvstoreHashtableAdd(db->keys_with_volatile_items, 0, o);
@@ -484,8 +500,8 @@ TEST_F(HfeIndexTest, MemorySweepOfIndexEntries) {
             exps[i] = now + (spans[s] / HFE_IDX_SWEEP_N) * (i + 1);
             robj *o = createHashObject();
             bool expired = false;
-            hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), exps[i], HASH_SET_COPY, &expired);
-            o = objectSetKeyAndExpire(o, sdsnew(name), EXPIRY_NONE);
+            hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), exps[i], HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+            o = objectSetKeyNameAndExpire(o, name, EXPIRY_NONE);
             hs[i] = o;
             dbIndexTrackAt(db, o, exps[i]);
         }
@@ -547,7 +563,7 @@ TEST_F(HfeIndexTest, ReplaceValueSwapPathUntracksOldRobj) {
 
     bool expired = false;
     robj *val = createHashObject();
-    hashTypeSet(val, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(val, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     robj *key = createStringObject("h1", 2);
     robj *valref = val;
     dbReplaceValue(db, key, &valref);
@@ -656,7 +672,7 @@ TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
 
     bool expired = false;
     robj *val = createHashObject();
-    hashTypeSet(val, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(val, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     robj *key = createStringObject("h1", 2);
     robj *valref = val;
     dbReplaceValue(db, key, &valref);
@@ -696,14 +712,14 @@ TEST_F(HfeIndexTest, TrackRaxShrinkKeepsExactMinimum) {
     robj *o = createHashObject();
     for (int i = 0; i < 50; i++) {
         snprintf(name, sizeof(name), "f%d", i);
-        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 900000 + i * 17 + 3, HASH_SET_COPY, &expired);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 900000 + i * 17 + 3, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     }
     for (int i = 99; i >= 0; i--) {
         snprintf(name, sizeof(name), "n%d", i);
-        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 100000 + i * 13 + 7, HASH_SET_COPY, &expired);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 100000 + i * 13 + 7, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     }
     if (objectGetEncoding(o) != OBJ_ENCODING_HASHTABLE) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-    o = objectSetKeyAndExpire(o, sdsnew("h1"), EXPIRY_NONE);
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
     objs[nobjs++] = o;
 
     dbIndexTrack(db, o);
@@ -746,7 +762,7 @@ TEST_F(HfeIndexTest, HelperPathANoneHintKeepsCacheWhenExpiryRemoved) {
     ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
 
     bool expired = false;
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, VOLATILE_HINT_NONE);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
@@ -764,7 +780,7 @@ TEST_F(HfeIndexTest, HelperPathANoneHintKeepsCacheOnNoopWrite) {
     ASSERT_EQ(c, t + 100000);
 
     bool expired = false;
-    hashTypeSet(o, sdsnew("p"), sdsnew("v9"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("p"), sdsnew("v9"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, VOLATILE_HINT_NONE);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
@@ -781,7 +797,7 @@ TEST_F(HfeIndexTest, HelperPathALaterHintKeepsCache) {
     ASSERT_EQ(c, t + 100000);
 
     bool expired = false;
-    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 300000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 300000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, t + 300000);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
@@ -798,7 +814,7 @@ TEST_F(HfeIndexTest, HelperPathAEarlierHintMovesCacheToHint) {
     ASSERT_EQ(c, t + 100000);
 
     bool expired = false;
-    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, t + 50000);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 50000);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
@@ -813,13 +829,13 @@ TEST_F(HfeIndexTest, HelperPathCTransitionAddsAtHint) {
     long long t = mstime() + 1000000;
     robj *o = createHashObject();
     bool expired = false;
-    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
-    o = objectSetKeyAndExpire(o, sdsnew("h1"), EXPIRY_NONE);
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
     objs[nobjs++] = o;
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
     ASSERT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
 
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbUpdateObjectWithVolatileItemsTracking(db, o, false, VOLATILE_TRACKED_NOT_INDEXED, t + 100000);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
@@ -862,7 +878,7 @@ TEST_F(HfeIndexTest, HelperPathDUnknownHintScans) {
     ASSERT_EQ(c, t + 100000);
 
     bool expired = false;
-    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, VOLATILE_HINT_UNKNOWN);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 50000);
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
@@ -880,7 +896,7 @@ TEST_F(HfeIndexTest, HelperPathDHashtableCacheIsEstimate) {
     expectCheckOk();
 
     bool expired = false;
-    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 50000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     dbUpdateObjectWithVolatileItemsTracking(db, o, true, hashTypeGetTrackedExpiry(o), t + 50000);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), hashTypeGetEarliestExpiry(o));
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
@@ -919,8 +935,8 @@ TEST_F(HfeIndexTest, DefragWalkMovesBucketsKeepsEntries) {
         exps[i] = now + 1000 + (long long)i * 7;
         robj *o = createHashObject();
         bool expired = false;
-        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), exps[i], HASH_SET_COPY, &expired);
-        o = objectSetKeyAndExpire(o, sdsnew(name), EXPIRY_NONE);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), exps[i], HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        o = objectSetKeyNameAndExpire(o, name, EXPIRY_NONE);
         hs[i] = o;
         dbIndexTrackAt(db, o, exps[i]);
     }

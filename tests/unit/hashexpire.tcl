@@ -1802,6 +1802,26 @@ start_server {tags {"hashexpire"}} {
 
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
+
+    test {MEMORY USAGE counts the volatile block of a hashtable hash} {
+        r del memusageblock
+        for {set i 0} {$i < 10} {incr i} {
+            r hset memusageblock f$i v
+        }
+        assert_encoding hashtable memusageblock
+        # samples 0 sums every entry, so the TTL field's entry is counted
+        # whatever the iteration order.
+        set before [r memory usage memusageblock samples 0]
+        r hexpire memusageblock 1000 FIELDS 1 f0
+        set with_ttl [r memory usage memusageblock samples 0]
+        # The entry of f0 grows by its expiry, at most 16 bytes after
+        # allocator rounding. The rest is the heap block holding the vset
+        # and the tracked expiry.
+        assert_morethan [expr {$with_ttl - $before}] 16
+        # Persisting the last volatile field frees the block.
+        r hpersist memusageblock FIELDS 1 f0
+        assert_equal $before [r memory usage memusageblock samples 0]
+    }
     r config set hash-max-listpack-entries $original_max
 
     test {HGETALL skips expired fields} {

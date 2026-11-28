@@ -1017,10 +1017,12 @@ class BgIterationTest : public ::testing::Test {
         simpleDelItem(itemNum);
         robj *o = createHashObject();
         bool expired = false;
-        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
-        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + field_ttl, HASH_SET_COPY, &expired);
+        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + field_ttl, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
         if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-        o = objectSetKeyAndExpire(o, sdsnew(keyStr(itemNum)), EXPIRY_NONE);
+        sds key = sdsnew(keyStr(itemNum));
+        o = objectSetKeyAndExpire(o, key, EXPIRY_NONE);
+        sdsfree(key);
         kvstoreHashtableAdd(db->keys, 0, o);
         dbIndexTrack(db, o);
 

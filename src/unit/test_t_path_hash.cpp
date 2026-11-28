@@ -41,6 +41,14 @@ TEST(PathHashTest, CountPrefixesAcrossCompressedEdgesAndBinaryPaths) {
  * set them, so without this every hash would start as a hashtable. */
 #define TRACKED_TEST_FIELD_EXPIRY 100000000LL
 
+/* hashTypeDelete does not take the field, so the caller frees it. */
+static bool hashTypeDeleteName(robj *o, const char *name) {
+    sds field = sdsnew(name);
+    bool deleted = hashTypeDelete(o, field);
+    sdsfree(field);
+    return deleted;
+}
+
 class HashTrackedExpiry : public ::testing::Test {
   protected:
     size_t saved_entries;
@@ -61,7 +69,7 @@ class HashTrackedExpiry : public ::testing::Test {
 static void makeVolatileListpack(robj **out) {
     robj *o = createHashObject();
     bool expired = false;
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
     *out = o;
 }
@@ -71,8 +79,8 @@ static void makeVolatileListpack(robj **out) {
 static void makeVolatileHashtable(robj **out) {
     robj *o = createHashObject();
     bool expired = false;
-    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
     hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
@@ -101,9 +109,9 @@ TEST_F(HashTrackedExpiry, HashtableRemoveOneOfTwoVolatileLeavesTrackedValue) {
     robj *o = NULL;
     makeVolatileHashtable(&o);
     bool expired = false;
-    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     hashTypeSetTrackedExpiry(o, 12345);
-    EXPECT_EQ(hashTypeDelete(o, sdsnew("f1")), true);
+    EXPECT_EQ(hashTypeDeleteName(o, "f1"), true);
     EXPECT_TRUE(hashTypeHasVolatileFields(o));
     EXPECT_EQ(hashTypeLength(o), 2u);
     EXPECT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
@@ -119,7 +127,7 @@ TEST_F(HashTrackedExpiry, HashtableRemoveLastVolatileReadsSentinel) {
     robj *o = NULL;
     makeVolatileHashtable(&o);
     hashTypeSetTrackedExpiry(o, 12345);
-    EXPECT_EQ(hashTypeDelete(o, sdsnew("f1")), true);
+    EXPECT_EQ(hashTypeDeleteName(o, "f1"), true);
     EXPECT_FALSE(hashTypeHasVolatileFields(o));
     EXPECT_EQ(hashTypeLength(o), 1u);
     EXPECT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
@@ -162,17 +170,17 @@ TEST_F(HashTrackedExpiry, ListpackFirstVolatileFieldCacheInPlace) {
 TEST_F(HashTrackedExpiry, ListpackLastVolatileRemovalMatchesNeverVolatile) {
     robj *plain = createHashObject();
     bool expired = false;
-    hashTypeSet(plain, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(plain, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     ASSERT_EQ(objectGetEncoding(plain), OBJ_ENCODING_LISTPACK);
     unsigned char *plain_zl = (unsigned char *)objectGetVal(plain);
     size_t plain_bytes = lpBytes(plain_zl);
 
     robj *o = createHashObject();
-    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
     hashTypeSetTrackedExpiry(o, 999999);
-    EXPECT_EQ(hashTypeDelete(o, sdsnew("f1")), true);
+    EXPECT_EQ(hashTypeDeleteName(o, "f1"), true);
     EXPECT_FALSE(hashTypeHasVolatileFields(o));
     EXPECT_EQ(hashTypeVolatileCount(o), 0);
     unsigned char *zl = (unsigned char *)objectGetVal(o);
@@ -196,7 +204,7 @@ TEST_F(HashTrackedExpiry, ListpackToHashtableKeepsTrackedValue) {
 TEST_F(HashTrackedExpiry, NonVolatileListpackToHashtableGivesSentinel) {
     robj *o = createHashObject();
     bool expired = false;
-    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
     hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
@@ -294,8 +302,8 @@ static void *volatileBlockOf(robj *o) {
 static void makeNoTTLHashtable(robj **out) {
     robj *o = createHashObject();
     bool expired = false;
-    hashTypeSet(o, sdsnew("p1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_COPY, &expired);
-    hashTypeSet(o, sdsnew("p2"), sdsnew("v2"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("p1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    hashTypeSet(o, sdsnew("p2"), sdsnew("v2"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
     hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
@@ -316,7 +324,7 @@ TEST_F(HashTrackedExpiry, BlockCreatedByFirstVolatileField) {
     makeNoTTLHashtable(&o);
     EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
     bool expired = false;
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     EXPECT_NE(volatileBlockOf(o), (void *)NULL);
     EXPECT_EQ(hashtableGetType((hashtable *)objectGetVal(o)), &hashWithVolatileItemsHashtableType);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
@@ -327,7 +335,7 @@ TEST_F(HashTrackedExpiry, BlockFreedWhenLastVolatileFieldDeleted) {
     robj *o = NULL;
     makeVolatileHashtable(&o);
     EXPECT_NE(volatileBlockOf(o), (void *)NULL);
-    EXPECT_EQ(hashTypeDelete(o, sdsnew("f1")), true);
+    EXPECT_EQ(hashTypeDeleteName(o, "f1"), true);
     EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
     EXPECT_EQ(hashtableGetType((hashtable *)objectGetVal(o)), &hashHashtableType);
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
@@ -340,7 +348,7 @@ TEST_F(HashTrackedExpiry, BlockFreedWhenLastVolatileFieldPersisted) {
     EXPECT_NE(volatileBlockOf(o), (void *)NULL);
     bool expired = false;
     /* Setting the field again with no TTL is the update path that drops its TTL. */
-    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_COPY, &expired);
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
     EXPECT_FALSE(hashTypeHasVolatileFields(o));
     EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
     EXPECT_EQ(hashtableGetType((hashtable *)objectGetVal(o)), &hashHashtableType);
@@ -352,10 +360,10 @@ TEST_F(HashTrackedExpiry, BlockGainAndLoseCyclesLeaveNoStalePointer) {
     makeNoTTLHashtable(&o);
     bool expired = false;
     for (int i = 0; i < 5; i++) {
-        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_COPY, &expired);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + TRACKED_TEST_FIELD_EXPIRY, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
         EXPECT_NE(volatileBlockOf(o), (void *)NULL);
         EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
-        EXPECT_EQ(hashTypeDelete(o, sdsnew("f1")), true);
+        EXPECT_EQ(hashTypeDeleteName(o, "f1"), true);
         EXPECT_EQ(volatileBlockOf(o), (void *)NULL);
     }
     EXPECT_EQ(hashTypeLength(o), 2u);
