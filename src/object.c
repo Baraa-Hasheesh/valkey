@@ -1407,7 +1407,7 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
         } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
             hashtable *ht = objectGetVal(o);
             hashtableIterator iter;
-            vset *volatile_fields = hashtableMetadata(ht);
+            void *volatile_block = *(void **)hashtableMetadata(ht);
             /* Skip entry validation: fields that have logically expired but
              * have not been reaped yet still occupy memory, so they must be
              * sampled like any other entry. hashtableSize() counts them, so
@@ -1424,7 +1424,12 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
             }
             hashtableCleanupIterator(&iter);
             if (samples) asize += (double)elesize / samples * hashtableSize(ht);
-            if (vsetIsValid(volatile_fields)) asize += vsetMemUsage(volatile_fields);
+            if (volatile_block) {
+                /* The block starts with the vset, see hashVolatileBlock in t_hash.c. */
+                vset *volatile_fields = volatile_block;
+                asize += zmalloc_size(volatile_block);
+                if (vsetIsValid(volatile_fields)) asize += vsetMemUsage(volatile_fields);
+            }
         } else {
             serverPanic("Unknown hash encoding");
         }

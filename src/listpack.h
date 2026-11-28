@@ -40,6 +40,8 @@
 
 #define LP_INTBUF_SIZE 21 /* 20 digits of -2^63 + 1 null term = 21. */
 #define LP_MAX_INT_ENCODING_LEN 9
+/* First byte of the 8-byte little-endian integer form (9 bytes total). */
+#define LP_ENCODING_64BIT_INT 0xF4
 /* Worst-case on-wire size of a tagged metadata entry: tag byte + widest
  * integer encoding + 1-byte backlen. Callers sizing an addition that
  * includes metadata (e.g. via lpSafeToAdd) must account for this. */

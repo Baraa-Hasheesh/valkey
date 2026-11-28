@@ -2120,13 +2120,21 @@ static int _lpEntryValidation(unsigned char *p, unsigned int head_count, void *u
      * so the caller can cross-check the header. */
     if (lpIsMetadata(p)) {
         if (!data->allow_metadata) return 0;
-        if (data->entries_seen == 0)
+        if (data->entries_seen == 0) {
             data->expected_volatile = lpGetMetadataValue(p);
-        else
+        } else if (data->entries_seen == 1 && data->expected_volatile != -1) {
+            /* Second leading header (tracked expiry), not a per-field expiry.
+             * The writer always uses the fixed 64-bit form so that updates
+             * are in place; anything else would make a later update resize
+             * the listpack, so reject it. */
+            if (*p != LP_ENCODING_64BIT_INT) return 0;
+        } else
             data->seen_volatile++;
         data->entries_seen++;
         return 1;
     }
+    /* A count header must be followed by the tracked-expiry entry. */
+    if (data->entries_seen == 1 && data->expected_volatile != -1) return 0;
     data->entries_seen++;
 
     if (data->fields == NULL) {
