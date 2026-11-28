@@ -103,6 +103,27 @@ start_server {tags {"hashexpire external:skip"}} {
         fairness_index_ok r
     }
 
+    test {FIELDS fairness: a hash with 200 due fields takes three visits (80-field cap kept)} {
+        # Keep-working: the per-key cap of 80 fields per visit is
+        # unchanged. 200 due fields need visits of 80, 80 and 40.
+        r flushall
+        r config set hash-max-listpack-entries 128
+        r debug set-active-expire 1
+        set fields {}
+        for {set i 0} {$i < 200} {incr i} {
+            lappend fields f$i v
+        }
+        set before [fairness_fields_visited r]
+        r hsetex h PX 100 FIELDS 200 {*}$fields
+        wait_for_condition 300 100 {
+            [r exists h] == 0
+        } else {
+            fail "Due fields were not reclaimed"
+        }
+        assert_equal 3 [expr {[fairness_fields_visited r] - $before}]
+        fairness_index_ok r
+    }
+
     test {FIELDS fairness: a 1500-field due hash is fully reclaimed with the index OK} {
         # Keep-working: no key is lost when a hash needs many visits and its list
         # entry is drained at the end of the pass.

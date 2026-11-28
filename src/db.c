@@ -192,9 +192,7 @@ bool hfeIndexCacheAllowed(robj *o, long long cache) {
 
 /* For hash keys, updates the tracking after a write to a hash that had or has volatile fields.
  * 'had_volatile' and 'tracked_before' are read by the caller before the write, since a listpack loses its cache
- * together with its header when the last volatile field goes. A transition adds or removes the hash. A hash that
- * had and still has volatile fields may need to move earlier: a TTL set earlier, an insert split, or a RAX shrink
- * after a removal can all lower the bound.
+ * together with its header when the last volatile field goes. A transition adds or removes the hash.
  *
  * The hint and the rule exist because rescanning the fields on every listpack write cut its throughput by 56% to
  * 67%.
@@ -2279,7 +2277,8 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
             bool removed = dbIndexRemove(db, o, tracked_before);
             serverAssert(removed);
         } else if (hashTypeGetTrackedExpiry(o) != VOLATILE_TRACKED_NOT_INDEXED) {
-            /* The RAX shrink in vsetRemoveExpired() can lower the bound of the remaining fields. */
+            /* Removing the due fields only raises the bound of the remaining ones, so this moves the hash earlier
+             * only when the bound is below its filed expiry. */
             dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
         }
 

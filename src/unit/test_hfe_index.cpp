@@ -294,6 +294,21 @@ TEST_F(HfeIndexTest, IterateVisitsEachHashOnceAndStopsOnFalse) {
     expectCheckOk();
 }
 
+/* hfeIndexEarliestPossible is not later than the cache of any hash in a non-empty index. */
+TEST_F(HfeIndexTest, EarliestPossibleIsNotLaterThanAnyCache) {
+    robj *a = newHash("hA", false);
+    robj *b = newHash("hB", true);
+    bool expired = false;
+    hashTypeSet(b, sdsnew("f1"), sdsnew("v1"), mstime() + 30000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexSet(db, a, hashTypeGetEarliestExpiry(a));
+    dbIndexSet(db, b, hashTypeGetEarliestExpiry(b));
+    ASSERT_EQ(idxSize(db), 2u);
+    long long earliest = hfeIndexEarliestPossible(db->volatile_items_by_expiry);
+    EXPECT_LE(earliest, hashTypeGetTrackedExpiry(a));
+    EXPECT_LE(earliest, hashTypeGetTrackedExpiry(b));
+    expectCheckOk();
+}
+
 /* hfeIndexPopDue on an empty index returns 0 and calls nothing. */
 TEST_F(HfeIndexTest, PopDueOnEmptyIndexReturnsZero) {
     hfeIdxCollect c = {{NULL, NULL, NULL, NULL}, 0, 0};
@@ -352,6 +367,7 @@ TEST_F(HfeIndexTest, PopDueRemovesDueHashesAndKeepsLaterOne) {
     hfeIndexStats(db->volatile_items_by_expiry, &entries, NULL);
     EXPECT_EQ(entries, 1u);
     EXPECT_EQ(hashTypeGetTrackedExpiry(c), c_cache);
+    EXPECT_LE(hfeIndexEarliestPossible(db->volatile_items_by_expiry), c_cache);
 
     /* Re-queue the popped hashes as the expire pass does, so the check sees them indexed again. The requeue
      * clause is relative to the server clock, so the clock is the pop time while the hashes are re-queued. */
@@ -903,6 +919,59 @@ TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
     decrRefCount(o);
 }
 
+/* RAX shrink: a hashtable hash with 150 volatile fields has a RAX
+ * field vset of two buckets more than one window apart, so the index files it
+ * under the exact minimum of the near fields. The near fields are added after
+ * the far ones, in descending expiry order, so the near bucket vector is not
+ * sorted. Removing the far fields shrinks the RAX to that vector, and the vset
+ * must sort it, or its first entry (not the minimum) becomes the estimate. The
+ * track after the removal must keep the entry at the minimum. The expiries are
+ * not aligned to the bucket end. */
+TEST_F(HfeIndexTest, TrackRaxShrinkKeepsExactMinimum) {
+    /* Anchor the expiries to a multiple of 8192 ms (VOLATILESET_BUCKET_INTERVAL_MAX,
+     * src/vset.c:723), so the bucket layout does not depend on the wall clock.
+     * The base stays in the future. The +7 and +3 offsets keep the expiries off
+     * the bucket ends, as the layout requires. */
+    const long long BUCKET_MAX = 1LL << 13;
+    long long now = (mstime() & ~(BUCKET_MAX - 1LL)) + (1LL << 20);
+    bool expired = false;
+    char name[32];
+    robj *o = createHashObject();
+    for (int i = 0; i < 50; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 900000 + i * 17 + 3, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    }
+    for (int i = 99; i >= 0; i--) {
+        snprintf(name, sizeof(name), "n%d", i);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), now + 100000 + i * 13 + 7, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    }
+    if (objectGetEncoding(o) != OBJ_ENCODING_HASHTABLE) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
+    objs[nobjs++] = o;
+
+    dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+    ASSERT_EQ(idxSize(db), 1u);
+    long long minimum = now + 100007;
+    /* The far bucket is more than one window after the near one, so the
+     * lower bound is the near bucket minimum. */
+    ASSERT_EQ(hashTypeGetEarliestExpiry(o), minimum);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), minimum);
+    expectCheckOk();
+
+    for (int i = 0; i < 50; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        sds field = sdsnew(name);
+        EXPECT_TRUE(hashTypeDelete(o, field));
+        sdsfree(field);
+    }
+    dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+
+    EXPECT_EQ(hashTypeGetEarliestExpiry(o), minimum);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), minimum);
+    EXPECT_EQ(idxSize(db), 1u);
+    expectCheckOk();
+}
+
 /* The cases below call dbUpdateObjectWithVolatileItemsTracking directly, the way a command site does, and read
  * the exact cache. DEBUG HFE-INDEX-CHECK only checks that the cache is a lower bound (cache <= exact earliest field
  * expiry, or within the requeue delay), so it cannot see a cache moved to a value no field has, or added at a
@@ -1083,6 +1152,52 @@ TEST_F(HfeIndexTest, HelperPathCase1RequeuedHashtableEarlierHint) {
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), h);
     EXPECT_EQ(idxSize(db), 1u);
     EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Debug invariant (hfeIndexCacheAllowed, db.c): a cache is allowed when it is not later than the exact earliest
+ * field expiry. A hashtable's bound (hashTypeGetEarliestExpiry) is the tracked minimum of its first bucket, and a
+ * removal does not raise that minimum, so the bound can sit below the exact minimum. A cache in (bound, exact] is
+ * then valid, and the check must accept it. The base compares with the bound and rejects it.
+ *
+ * The first bucket holds 201 fields in one 16 ms bin, which is a hashtable bucket (a vector bucket holds at most
+ * 127). The earliest field is removed, so the bucket minimum stays at its expiry. */
+TEST_F(HfeIndexTest, CacheAllowedUsesExactMinimum) {
+    server.enable_debug_assert = 1;
+    /* Anchor to a multiple of the 8192 ms bucket window, as TrackRaxShrinkKeepsExactMinimum does. The +8 offset
+     * keeps every field of the bin in one 16 ms bin. */
+    const long long BUCKET_MAX = 1LL << 13;
+    long long base = (mstime() & ~(BUCKET_MAX - 1LL)) + (1LL << 20);
+    server.mstime = mstime();
+    long long first = base;
+    long long exact = base + 8;
+    bool expired = false;
+    char name[32];
+    robj *o = createHashObject();
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+    hashTypeSet(o, sdsnew("e0"), sdsnew("v"), first, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    for (int i = 0; i < 200; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        hashTypeSet(o, sdsnew(name), sdsnew("v"), exact, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    }
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
+    objs[nobjs++] = o;
+
+    dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+    ASSERT_EQ(idxSize(db), 1u);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), first);
+    ASSERT_TRUE(hashTypeDeleteName(o, "e0"));
+    /* Precondition: the bound is stale, below the exact minimum that the test itself left in the hash. */
+    ASSERT_LT(hashTypeGetEarliestExpiry(o), exact);
+
+    EXPECT_TRUE(hfeIndexCacheAllowed(o, exact));
+    EXPECT_FALSE(hfeIndexCacheAllowed(o, exact + 1));
+
+    /* The cache moved to the exact minimum is a valid state, so DEBUG HFE-INDEX-CHECK must accept it. */
+    dbIndexRemove(db, o, hashTypeGetTrackedExpiry(o));
+    dbIndexSet(db, o, exact);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), exact);
     expectCheckOk();
 }
 

@@ -53,14 +53,14 @@ static int hfeIndexPopAdapter(void *entry, void *ctx) {
 
 size_t hfeIndexPopDue(hfeIndex *idx, hfeIndexPopFunc fn, mstime_t now, size_t max_count, void *ctx) {
     if (!vsetIsValid(&idx->set) || vsetIsEmpty(&idx->set)) return 0;
-    if (vsetEstimatedEarliestExpiry(&idx->set, hfeIndexGetExpiry) > now) return 0;
+    if (vsetEarliestPossibleExpiry(&idx->set, hfeIndexGetExpiry) > now) return 0;
     hfeIndexPopCtx pc = {fn, ctx};
     return vsetRemoveExpired(&idx->set, hfeIndexGetExpiry, hfeIndexPopAdapter, now, max_count, &pc);
 }
 
 long long hfeIndexEarliestPossible(hfeIndex *idx) {
     serverAssert(!vsetIsEmpty(&idx->set));
-    return vsetEstimatedEarliestExpiry(&idx->set, hfeIndexGetExpiry);
+    return vsetEarliestPossibleExpiry(&idx->set, hfeIndexGetExpiry);
 }
 
 void hfeIndexStats(hfeIndex *idx, size_t *entries, size_t *bytes) {

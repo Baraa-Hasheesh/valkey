@@ -46,14 +46,14 @@ bool hfeIndexRemove(hfeIndex *idx, robj *o, long long tracked);
  * bound the entry was filed under, and 'oldo' is never dereferenced. Returns false when the entry is not found. */
 bool hfeIndexUpdate(hfeIndex *idx, robj *oldo, robj *newo, long long old_expiry, long long new_expiry);
 
-/* The expire pass's front read and removal. When the front of the index, as the index's estimate (hfeIndexEarliestPossible),
- * is later than 'now', or the index is empty, returns 0. Otherwise removes up to 'max_count' hashes that may be due at
+/* The expire pass's front read and removal. When the front of the index, as a bound (hfeIndexEarliestPossible), is
+ * later than 'now', or the index is empty, returns 0. Otherwise removes up to 'max_count' hashes that may be due at
  * 'now' and calls 'fn' for each, without touching the index from 'fn'. Returns the number of hashes 'fn' counted.
  * The removed hashes keep their cache, and the caller marks them not indexed. */
 size_t hfeIndexPopDue(hfeIndex *idx, hfeIndexPopFunc fn, mstime_t now, size_t max_count, void *ctx);
 
-/* The index's estimate of its earliest expiry, as vsetEstimatedEarliestExpiry reads it. The index must not be empty:
- * the function asserts it. */
+/* The earliest expiry the index may hold, as a bound and not a cache: it is not later than any cache in the index.
+ * The index must not be empty: the function asserts it. */
 long long hfeIndexEarliestPossible(hfeIndex *idx);
 
 /* The entry count and the memory of the index, in one call. Either output may be NULL. */

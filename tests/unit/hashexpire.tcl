@@ -5744,6 +5744,18 @@ proc hfe_index_setup_enc {r enc} {
     }
 }
 
+proc hfe_index_fill {r prefix n ttl} {
+    # Pipeline n one-field hashes whose field expires in ttl ms.
+    set rd [valkey_deferring_client]
+    for {set i 0} {$i < $n} {incr i} {
+        $rd hsetex $prefix:$i PX $ttl FIELDS 1 f v
+    }
+    for {set i 0} {$i < $n} {incr i} {
+        $rd read
+    }
+    $rd close
+}
+
 start_server {tags {"hashexpire external:skip"}} {
     test {HFE index: HSETEX with a TTL adds the hash to the index} {
         r flushall
@@ -5925,6 +5937,35 @@ start_server {tags {"hashexpire external:skip"}} {
         hfe_index_ok r
         assert_morethan [r httl h FIELDS 1 f1] 0
         r config set appendonly no
+    }
+
+    test {HFE index: due fields among far-future hashes are reclaimed after DEBUG RELOAD, FLUSHDB ASYNC and SWAPDB} {
+        # 100 hashes due in 1s among 10000 due in 24h. Sampling in keyspace
+        # order needs about a minute to visit them all; the index finds the
+        # due ones first, so each wait (6s, 5s after the expiry) is enough.
+        set far 10000
+        foreach op {reload flushdb swapdb} {
+            r flushall
+            hfe_index_fill r far $far 86400000
+            hfe_index_fill r due 100 1000
+            switch $op {
+                reload {r debug reload}
+                flushdb {
+                    # Flush and refill, so the due hashes join a new index.
+                    r flushdb async
+                    hfe_index_fill r far $far 86400000
+                    hfe_index_fill r due 100 1000
+                }
+                swapdb {r swapdb 9 10; r select 10}
+            }
+            wait_for_condition 60 100 {
+                [r dbsize] == $far
+            } else {
+                fail "After $op, [expr {[r dbsize] - $far}] of 100 due hashes are not reclaimed"
+            }
+            assert_morethan [r httl far:0 FIELDS 1 f] 0
+            r select 9
+        }
     }
 }
 
@@ -6394,6 +6435,78 @@ start_server {tags {"hashexpire external:skip"}} {
         hfe_index_ok r
         assert_equal hashtable [r object encoding h]
         assert_equal 1 [r hpexpire h 10000 FIELDS 1 f0]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index hooks: an earlier TTL that splits a full first RAX bucket moves the cache} {
+        r flushall
+        # Hashtable encoding for every hash in this test, so the field vset is used.
+        hfe_index_setup_enc r hashtable
+        # Window A ends at aend, a multiple of 8192 ms, about +3600 s from now.
+        # 127 fields sit in A, spread over several 16 ms windows, and the last
+        # one ends exactly at aend. So the first RAX bucket is a full vector of
+        # 127 with min_bucket_ts != max_bucket_ts (vset.c splitBucketIfPossible).
+        set aend [expr {([clock milliseconds] + 3600000) / 8192 * 8192 + 8192}]
+        for {set i 0} {$i < 127} {incr i} {
+            set exp [expr {$aend - 8192 + $i * 64}]
+            if {$i == 126} { set exp [expr {$aend - 8}] }
+            r hset h f$i v$i
+            assert_equal 1 [r hpexpireat h $exp FIELDS 1 f$i]
+        }
+        # The 128th field goes to a later window, which turns the vset into a RAX.
+        r hset h f127 v127
+        assert_equal 1 [r hpexpireat h [expr {$aend + 16384 + 100}] FIELDS 1 f127]
+        # DEBUG RELOAD enters the hash through dbAdd, so the cache is the
+        # first bucket end, aend.
+        r debug reload
+        assert_equal hashtable [r object encoding h]
+        hfe_index_ok r
+        # z has no TTL, then gets one inside the first window, earlier than aend.
+        # That splits the full first bucket and lowers the bound.
+        r hset h z zv
+        hfe_index_ok r
+        assert_equal 1 [r hpexpireat h [expr {$aend - 4000}] FIELDS 1 z]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index hooks: HSETEX KEEPTTL on far fields of a RAX hash keeps the index valid} {
+        hfe_index_rax_setup r
+        set pairs {}
+        foreach name [hfe_index_names f 100 150] { lappend pairs $name new }
+        r hsetex h KEEPTTL FIELDS 50 {*}$pairs
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_morethan [r httl h FIELDS 1 f100] 0
+    }
+
+    test {HFE index hooks: HPERSIST of the far fields shrinks the RAX and moves the cache} {
+        hfe_index_rax_setup r
+        assert_equal [lrepeat 50 1] [r hpersist h FIELDS 50 {*}[hfe_index_names f 100 150]]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_morethan [r httl h FIELDS 1 f0] 0
+    }
+
+    test {HFE index hooks: HGETDEL of the far fields shrinks the RAX and moves the cache} {
+        hfe_index_rax_setup r
+        assert_equal 50 [llength [r hgetdel h FIELDS 50 {*}[hfe_index_names f 100 150]]]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+    }
+
+    test {HFE index hooks: HSET that clears the TTL of the far fields shrinks the RAX and moves the cache} {
+        hfe_index_rax_setup r
+        r hset h {*}[hfe_index_pairs f 100 150]
+        hfe_index_ok r
+        assert_equal 1 [get_keys_with_volatile_items r]
+        assert_equal -1 [r httl h FIELDS 1 f100]
+    }
+
+    test {HFE index hooks: HDEL of the far fields shrinks the RAX and moves the cache} {
+        hfe_index_rax_setup r
+        assert_equal 50 [r hdel h {*}[hfe_index_names f 100 150]]
         hfe_index_ok r
         assert_equal 1 [get_keys_with_volatile_items r]
     }

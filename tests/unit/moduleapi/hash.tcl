@@ -43,6 +43,32 @@ start_server {tags {"modules"}} {
         assert_match {*keys_with_volatile_items=1*} [r info keyspace]
     }
 
+    test {Module hash delete of the far fields of a RAX hash keeps the HFE index exact} {
+        r flushall
+        r config set hash-max-listpack-entries 128
+        # 100 near fields at +100 s and 50 far fields at +900 s, with
+        # expiries that are not aligned to the RAX bucket end.
+        for {set i 0} {$i < 100} {incr i} {
+            r hsetex rx PX [expr {100000 + $i * 13 + 7}] FIELDS 1 n$i v
+        }
+        for {set i 0} {$i < 50} {incr i} {
+            r hsetex rx PX [expr {900000 + $i * 17 + 3}] FIELDS 1 f$i v
+        }
+        assert_equal hashtable [r object encoding rx]
+        # Enter the hash into the index through the reload path (dbAdd).
+        r debug reload
+        assert_equal OK [r debug hfe-index-check]
+        assert_match {*keys_with_volatile_items=1*} [r info keyspace]
+        # Delete the far fields through the module. The RAX shrinks to one bucket,
+        # so the earliest expiry becomes the exact minimum of the near fields.
+        for {set i 0} {$i < 50} {incr i} {
+            assert_equal 1 [r hash.set rx "" f$i :delete:]
+        }
+        assert_equal 100 [r hlen rx]
+        assert_equal OK [r debug hfe-index-check]
+        assert_match {*keys_with_volatile_items=1*} [r info keyspace]
+    }
+
     test "Unload the module - hash" {
         assert_equal {OK} [r module unload hash]
     }
