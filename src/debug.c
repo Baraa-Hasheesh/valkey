@@ -521,6 +521,9 @@ void debugCommand(client *c) {
             "HFE-INDEX-CHECK",
             "    Check the per-DB index of hashes with volatile fields against the keys tracked",
             "    for them. Reply OK, or an error naming the first inconsistent key.",
+            "HFE-INDEX-DEFRAG-STATS",
+            "    Reply with the number of index bucket visits made by the active defrag stage",
+            "    of the HFE index since the last CONFIG RESETSTAT.",
             "HTSTATS <dbid> [full]",
             "    Return hash table statistics of the specified database.",
             "HTSTATS-KEY <key> [full]",
@@ -1161,6 +1164,8 @@ void debugCommand(client *c) {
         } else {
             addReply(c, shared.ok);
         }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "hfe-index-defrag-stats") && c->argc == 2) {
+        addReplyLongLong(c, server.stat_hfe_index_defrag_visits);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "stringmatch-test") && c->argc == 2) {
         stringmatchlen_fuzz_test();
         addReplyStatus(c, "Apparently the server did not crash: test passed");
