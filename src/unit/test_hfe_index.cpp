@@ -71,10 +71,14 @@ class HfeIndexTest : public ::testing::Test {
     serverDb *db;
     robj *objs[4];
     int nobjs;
+    int saved_debug_assert;
+    mstime_t saved_server_mstime;
 
     void SetUp() override {
         saved_entries = server.hash_max_listpack_entries;
         saved_value = server.hash_max_listpack_value;
+        saved_debug_assert = server.enable_debug_assert;
+        saved_server_mstime = server.mstime;
         server.hash_max_listpack_entries = 128;
         server.hash_max_listpack_value = 64;
         db = createDatabase(0);
@@ -101,6 +105,8 @@ class HfeIndexTest : public ::testing::Test {
         zfree(db);
         server.hash_max_listpack_entries = saved_entries;
         server.hash_max_listpack_value = saved_value;
+        server.enable_debug_assert = saved_debug_assert;
+        server.mstime = saved_server_mstime;
     }
 
     /* Creates a hash named key with one non-volatile field "p" and one
@@ -111,6 +117,21 @@ class HfeIndexTest : public ::testing::Test {
         bool expired = false;
         hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
         hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + HFE_IDX_TTL, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+        o = objectSetKeyNameAndExpire(o, key, EXPIRY_NONE);
+        objs[nobjs++] = o;
+        return o;
+    }
+
+    /* Creates a hash named key with the non-volatile field "p" and, when t is not 0, the volatile fields
+     * "f1" at t + 100000 and "f2" at t + 200000. The hashtable form converts the listpack after the fields
+     * are set. The hash is not indexed. */
+    robj *newAnchoredHash(const char *key, long long t, bool as_hashtable) {
+        robj *o = createHashObject();
+        bool expired = false;
+        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), t + 200000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
         if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
         o = objectSetKeyNameAndExpire(o, key, EXPIRY_NONE);
         objs[nobjs++] = o;
@@ -156,6 +177,7 @@ class HfeIndexTest : public ::testing::Test {
         EXPECT_TRUE(strstr(err, needle) != NULL) << err;
         sdsfree(err);
     }
+
 };
 
 /* Collects the hashes that hfeIndexIterate passes to its callback. */
@@ -172,6 +194,13 @@ static bool hfeIdxIterateVisit(robj *o, void *ctx) {
     if (c->count < HFE_IDX_SEEN_MAX) c->seen[c->count] = o;
     c->count++;
     return c->stop_after == 0 || c->count < c->stop_after;
+}
+
+static int hfeIdxPopVisit(robj *o, void *ctx) {
+    hfeIdxCollect *c = (hfeIdxCollect *)ctx;
+    if (c->count < HFE_IDX_SEEN_MAX) c->seen[c->count] = o;
+    c->count++;
+    return 1;
 }
 
 /* How many of the first min(count, HFE_IDX_SEEN_MAX) collected hashes are o. */
@@ -746,4 +775,165 @@ TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
 
     /* Drop the extra reference. The keyspace no longer holds o. */
     decrRefCount(o);
+}
+
+/* The cases below call dbUpdateObjectWithVolatileItemsTracking directly, the way a command site does, and read
+ * the exact cache. DEBUG HFE-INDEX-CHECK only checks that the cache is a lower bound (cache <= exact earliest field
+ * expiry, or within the requeue delay), so it cannot see a cache moved to a value no field has, or added at a
+ * wrong value. The helper's own assert runs here (enable_debug_assert is set
+ * per test, and the fixture restores it). Expiries are anchored in the future. Each encoding gets its own key,
+ * and the hash is untracked before the next one is indexed, so the index holds one hash at a time. */
+
+/* Case 1 (expiry hint, indexed): an earlier hint moves the cache and the entry to the hint,
+ * and a later hint keeps the cache and the entry. Both encodings, the same rule. The hashtable
+ * earlier hint passes at the base too, where the estimate happens to equal the hint. */
+TEST_F(HfeIndexTest, HelperPathCase1ExpiryHint) {
+    server.enable_debug_assert = 1;
+    int n = 0;
+    for (int ht = 0; ht <= 1; ht++) {
+        for (int earlier = 1; earlier >= 0; earlier--) {
+            char key[16];
+            snprintf(key, sizeof(key), "h%d", ++n);
+            long long t = mstime() + 1000000;
+            robj *o = newAnchoredHash(key, t, ht);
+            ASSERT_EQ(objectGetEncoding(o), ht ? OBJ_ENCODING_HASHTABLE : OBJ_ENCODING_LISTPACK);
+            dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+            ASSERT_EQ(idxSize(db), 1u);
+            long long c = hashTypeGetTrackedExpiry(o);
+            ASSERT_EQ(c, t + 100000);
+
+            long long hint = earlier ? t + 50000 : t + 300000;
+            bool expired = false;
+            hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), hint, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+            dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, hint);
+            EXPECT_EQ(hashTypeGetTrackedExpiry(o), earlier ? t + 50000 : t + 100000);
+            EXPECT_EQ(idxSize(db), 1u);
+            EXPECT_TRUE(inKvstore(o));
+            expectCheckOk();
+            dbIndexRemove(db, o, hashTypeGetTrackedExpiry(o));
+        }
+    }
+}
+
+/* Case 2 (NONE hint, indexed): an expiry removed from a field, and a write that sets no expiry, both keep the
+ * cache. The cache stays a lower bound for the remaining field at t + 100000 or later. Both encodings. */
+TEST_F(HfeIndexTest, HelperPathCase2NoneHint) {
+    server.enable_debug_assert = 1;
+    int n = 0;
+    for (int ht = 0; ht <= 1; ht++) {
+        for (int removed = 1; removed >= 0; removed--) {
+            char key[16];
+            snprintf(key, sizeof(key), "h%d", ++n);
+            long long t = mstime() + 1000000;
+            robj *o = newAnchoredHash(key, t, ht);
+            dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+            long long c = hashTypeGetTrackedExpiry(o);
+            ASSERT_EQ(c, t + 100000);
+            ASSERT_EQ(idxSize(db), 1u);
+
+            bool expired = false;
+            if (removed) {
+                /* HPERSIST-like: f1 loses its TTL, no expiry is written. */
+                hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+            } else {
+                /* A no-op write to a field without a TTL. */
+                hashTypeSet(o, sdsnew("p"), sdsnew("v9"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+            }
+            dbUpdateObjectWithVolatileItemsTracking(db, o, true, c, VOLATILE_HINT_NONE);
+            EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+            EXPECT_EQ(idxSize(db), 1u);
+            EXPECT_TRUE(inKvstore(o));
+            expectCheckOk();
+            dbIndexRemove(db, o, hashTypeGetTrackedExpiry(o));
+        }
+    }
+}
+
+/* Case 3, first volatile field (hashtable): a hashtable with no volatile fields gets its first TTL from the
+ * command. The hint is the exact minimum, so the entry is added at the hint. The listpack form is
+ * HelperPathCTransitionAddsAtHint. */
+TEST_F(HfeIndexTest, HelperPathCase3FirstVolatileAddsAtHint) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = createHashObject();
+    bool expired = false;
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
+    objs[nobjs++] = o;
+    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, false, VOLATILE_TRACKED_NOT_INDEXED, t + 100000);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+    EXPECT_EQ(idxSize(db), 1u);
+    EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Case 3, first volatile field (listpack): a plain listpack (no volatile fields, not indexed) gets its first TTL
+ * from the command. The hint is the exact minimum, so the entry is added at the hint, not at a scan result. */
+TEST_F(HfeIndexTest, HelperPathCTransitionAddsAtHint) {
+    server.enable_debug_assert = 1;
+    long long t = mstime() + 1000000;
+    robj *o = createHashObject();
+    bool expired = false;
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
+    objs[nobjs++] = o;
+    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
+    ASSERT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), t + 100000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbUpdateObjectWithVolatileItemsTracking(db, o, false, VOLATILE_TRACKED_NOT_INDEXED, t + 100000);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+    EXPECT_EQ(idxSize(db), 1u);
+    EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Case 3, second branch (not indexed, had volatile fields), both encodings: the hint is not the minimum, so the
+ * scan must find the earliest field, here t + 100000, and not use the hint t + 200000. A NONE hint scans too. */
+TEST_F(HfeIndexTest, HelperPathCase3NotIndexedScans) {
+    server.enable_debug_assert = 1;
+    int n = 0;
+    for (int ht = 0; ht <= 1; ht++) {
+        char key[16];
+        snprintf(key, sizeof(key), "h%d", ++n);
+        long long t = mstime() + 1000000;
+        robj *o = newAnchoredHash(key, t, ht);
+        dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+        ASSERT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+
+        dbIndexRemove(db, o, hashTypeGetTrackedExpiry(o));
+        ASSERT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+        ASSERT_EQ(idxSize(db), 0u);
+        dbUpdateObjectWithVolatileItemsTracking(db, o, true, VOLATILE_TRACKED_NOT_INDEXED, t + 200000);
+        EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+        EXPECT_EQ(idxSize(db), 1u);
+        EXPECT_TRUE(inKvstore(o));
+        expectCheckOk();
+
+        dbIndexRemove(db, o, hashTypeGetTrackedExpiry(o));
+        ASSERT_EQ(idxSize(db), 0u);
+        dbUpdateObjectWithVolatileItemsTracking(db, o, true, VOLATILE_TRACKED_NOT_INDEXED, VOLATILE_HINT_NONE);
+        EXPECT_EQ(hashTypeGetTrackedExpiry(o), t + 100000);
+        EXPECT_EQ(idxSize(db), 1u);
+        EXPECT_TRUE(inKvstore(o));
+        expectCheckOk();
+        dbIndexRemove(db, o, hashTypeGetTrackedExpiry(o));
+    }
+}
+
+/* Defrag of the index buckets (the index defrag stage, t8). The callback copies
+ * bucket memory only. It never reads or moves an entry, which is the contract
+ * the per-hash field defrag uses. vsetScanDefrag walks the buckets with a cursor
+ * and returns 0 when the walk is done. */
+static void *hfeIdxBucketCopy(void *ptr) {
+    size_t size = zmalloc_usable_size(ptr);
+    void *newptr = zmalloc(size);
+    memcpy(newptr, ptr, size);
+    zfree(ptr);
+    return newptr;
 }
