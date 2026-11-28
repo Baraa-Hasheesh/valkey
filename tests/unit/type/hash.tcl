@@ -1268,13 +1268,12 @@ start_server {tags {"hash needs:debug"}} {
         assert_equal OK [hfe_index_check]
     }
 
-    test {DEBUG HFE-INDEX-CHECK reports a volatile hash that is not in the index} {
-        # Scenario 3 of the index step: no write path feeds the per-DB index yet,
-        # so a hash that gets a volatile field through HEXPIRE is reported.
-        # The write-hook step must change this expectation.
+    test {DEBUG HFE-INDEX-CHECK returns OK after HEXPIRE makes a hash volatile} {
+        # HEXPIRE goes through the index-aware write hooks, so the hash that
+        # gets its first volatile field is filed in the per-DB index.
         r flushall
         r hset vh f1 v1 f2 v2
         assert_equal {1} [r hexpire vh 1000 FIELDS 1 f1]
-        assert_match {*HFE-INDEX-CHECK*not in the index*} [hfe_index_check]
+        assert_equal OK [hfe_index_check]
     }
 }
