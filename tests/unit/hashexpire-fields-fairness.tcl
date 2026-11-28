@@ -16,14 +16,6 @@ proc fairness_fields_visited {r} {
     return [dict get $res visited]
 }
 
-proc fairness_count_existing {r prefix n} {
-    set c 0
-    for {set i 0} {$i < $n} {incr i} {
-        incr c [$r exists $prefix$i]
-    }
-    return $c
-}
-
 proc fairness_count_hlen_one {r prefix n} {
     set c 0
     for {set i 0} {$i < $n} {incr i} {
@@ -36,71 +28,97 @@ proc fairness_count_hlen_one {r prefix n} {
 
 start_server {tags {"hashexpire external:skip"}} {
     test {FIELDS fairness: due small hashes get a turn between two visits of a big due hash} {
-        # Scenario 1 (R14). The big hash has 500 due fields, so it takes 7 visits
-        # of 80 fields each. Its fields are due 200 ms after the write, the 10 small
-        # hashes 400 ms after it, so the big hash is the index front. The small hashes
-        # are all due before the first cron call. Every visit emits one hexpired event
-        # with the key name, so the event order shows the visit order. On base the
-        # big hash is re-inserted at once and gets all 7 visits before any small
-        # hash. With the per-pass list the second big visit comes after the 10 small
-        # hashes.
+        # Scenario 1 (R14). The big hash has 200 due fields, so it takes 3 visits of
+        # at most 80 fields. Its fields are due before the small hashes' fields, so it
+        # is the index front. Every visit emits one hexpired event with the key name,
+        # so the event order shows the visit order. The loop pops up to 1024 due hashes
+        # per call (ACTIVE_EXPIRE_FIELDS_BATCH), so more than 1024 small hashes are
+        # needed: the first batch is the big hash and 1023 smalls, and the big hash's
+        # second visit can only come before the last 77 smalls if it is not held.
+        # The smalls are due more than one index window (8192 ms) after the big hash,
+        # so the big hash is the earliest window: the window order is deterministic
+        # (entries inside one window are not sorted).
+        # A still-due hash is held until the pass ends, so its second visit comes
+        # after all the small hashes. Without the hold the events show big before the
+        # last smalls, and the test fails. A pass that ends on the time cap re-inserts
+        # the held hash, and it is the front again. So under valgrind, a wrong order
+        # after a time cap is retried.
+        set nsmall 1100
         r flushall
         r config set hash-max-listpack-entries 128
         r config set notify-keyspace-events Ex
-        r debug set-active-expire 0
+        r config set active-expire-effort 10
         set rd [valkey_deferring_client]
         assert_equal {1} [psubscribe $rd __keyevent@*__:hexpired]
-
-        set t0 [clock milliseconds]
+        set wr [valkey_deferring_client]
         set fields {}
-        for {set i 0} {$i < 500} {incr i} {
+        for {set i 0} {$i < 200} {incr i} {
             lappend fields f$i v
         }
-        r hsetex big PX 200 FIELDS 500 {*}$fields
-        for {set i 0} {$i < 10} {incr i} {
-            r hsetex small:$i PX 400 FIELDS 1 f v
-        }
-        wait_for_condition 100 20 {
-            [clock milliseconds] - $t0 > 600
-        } else {
-            fail "Clock did not pass the field deadlines"
-        }
 
-        r debug set-active-expire 1
-        wait_for_condition 300 100 {
-            [r exists big] == 0 && [fairness_count_existing r small: 10] == 0
-        } else {
-            fail "Due fields were not reclaimed"
-        }
+        set decided 0
+        for {set attempt 0} {$attempt < 10 && !$decided} {incr attempt} {
+            r flushall
+            r debug set-active-expire 0
+            r hsetex big PX 100 FIELDS 200 {*}$fields
+            # Pipelined writes: the small hashes are all written within a few ms.
+            for {set i 0} {$i < $nsmall} {incr i} {
+                $wr hsetex small:$i PX 8500 FIELDS 1 f v
+            }
+            for {set i 0} {$i < $nsmall} {incr i} {
+                $wr read
+            }
+            # Every small field is due 8500 ms after its own write, so wait from the
+            # last write: all due fields are due before active expiry is enabled.
+            set written [clock milliseconds]
+            wait_for_condition 500 20 {
+                [clock milliseconds] - $written > 8700
+            } else {
+                fail "Clock did not pass the field deadlines"
+            }
 
-        # 7 visits of big and 10 visits of small, one event each.
-        set order {}
-        for {set i 0} {$i < 17} {incr i} {
-            lappend order [lindex [$rd read] 3]
+            # Enable active expiry and keep the server busy past the next serverCron in
+            # the same EXEC, so the first pass is a serverCron slow cycle (43 ms at
+            # effort 10) and not a fast cycle from beforeSleep.
+            set cap_before [s expired_time_cap_reached_count]
+            r multi
+            r debug set-active-expire 1
+            r debug sleep 0.2
+            r exec
+            wait_for_condition 300 100 {
+                [r dbsize] == 0
+            } else {
+                fail "Due fields were not reclaimed"
+            }
+            set capped [expr {[s expired_time_cap_reached_count] != $cap_before}]
+
+            # 3 visits of big and one visit of each small hash, one event each.
+            set order {}
+            for {set i 0} {$i < 3 + $nsmall} {incr i} {
+                lappend order [lindex [$rd read] 3]
+            }
+            fairness_index_ok r
+
+            set second_big [lsearch -start [expr {[lsearch $order big] + 1}] $order big]
+            set smalls_before [llength [lsearch -all [lrange $order 0 $second_big] small:*]]
+            if {$smalls_before == $nsmall} {
+                set decided 1
+            } elseif {!$capped || !$::valgrind} {
+                fail "Big hash got a second visit at index $second_big, after $smalls_before of $nsmall small due hashes (first few after it: [lrange $order [expr {$second_big - 2}] [expr {$second_big + 2}]])"
+            } else {
+                puts "FIELDS fairness: time cap hit with a second big visit at index $second_big, retrying"
+            }
         }
         $rd close
-
-        set second_big -1
-        set seen 0
-        for {set i 0} {$i < [llength $order]} {incr i} {
-            if {[lindex $order $i] eq "big"} {
-                incr seen
-                if {$seen == 2} {
-                    set second_big $i
-                    break
-                }
-            }
+        $wr close
+        r config set active-expire-effort 1
+        if {!$decided} {
+            # Every attempt hit the time cap. Only valgrind is that slow.
+            assert {$::valgrind}
+            puts "FIELDS fairness: every attempt hit the time cap, order not checked"
+        } else {
+            puts "FIELDS fairness: order checked after $attempt attempt(s)"
         }
-        set smalls_before 0
-        for {set i 0} {$i < $second_big} {incr i} {
-            if {[string match small:* [lindex $order $i]]} {
-                incr smalls_before
-            }
-        }
-        if {$smalls_before != 10} {
-            fail "Big hash got a second visit before the small due hashes: order was $order"
-        }
-        fairness_index_ok r
     }
 
     test {FIELDS fairness: a hash with 200 due fields takes three visits (80-field cap kept)} {
