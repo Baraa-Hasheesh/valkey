@@ -3878,6 +3878,10 @@ robj *hashTypeDup(robj *o);
 bool hashTypeHasVolatileFields(robj *o);
 /* Tracked-expiry cache value meaning "the hash is not in the per-DB index". */
 #define VOLATILE_TRACKED_NOT_INDEXED (-1)
+/* 'hint' of dbUpdateObjectWithVolatileItemsTracking() besides an expiry: the command wrote no expiry, or the caller
+ * cannot tell. Both differ from any valid expiry and from -1. */
+#define VOLATILE_HINT_NONE (-2)
+#define VOLATILE_HINT_UNKNOWN (-3)
 /* Delay before a hash with expired fields left over by a bounded pass is requeued. */
 #define ACTIVE_EXPIRE_REQUEUE_MS 1000
 long long hashTypeGetTrackedExpiry(robj *o);
@@ -4121,7 +4125,12 @@ void dbIndexUntrack(serverDb *db, robj *o);
 bool dbIndexUntrackAt(serverDb *db, robj *o, long long tracked);
 sds hfeIndexCheckDb(serverDb *db);
 sds hfeIndexCheck(void);
-void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o, bool had_volatile, long long tracked_before);
+void dbUpdateObjectWithVolatileItemsTracking(serverDb *db,
+                                             robj *o,
+                                             bool had_volatile,
+                                             long long tracked_before,
+                                             long long hint);
+bool hfeIndexCacheAllowed(robj *o, long long cache);
 
 /* API to get key arguments from commands */
 #define GET_KEYSPEC_DEFAULT 0
