@@ -6121,12 +6121,10 @@ start_server {tags {"hashexpire external:skip"}} {
         assert_equal 1 [r hpexpire h 300 FIELDS 1 a]
         hfe_index_ok r
         assert_equal 1 [get_keys_with_volatile_items r]
-        # Wait for the reclaim too: the field is logically expired first, and
-        # the index entry is removed when the expiry cycle reclaims it.
         wait_for_condition 50 100 {
-            [r hexists h a] == 0 && [get_keys_with_volatile_items r] == 0
+            [r hexists h a] == 0
         } else {
-            fail "field a did not expire or leave the index"
+            fail "field a did not expire"
         }
         hfe_index_ok r
         assert_equal 0 [get_keys_with_volatile_items r]
@@ -6264,14 +6262,14 @@ start_server {tags {"hashexpire external:skip needs:repl"}} {
             hfe_index_ok r
 
             wait_for_condition 50 100 {
-                [r hexists h f0] == 0 && [get_keys_with_volatile_items r] == 0
+                [r hexists h f0] == 0
             } else {
-                fail "field f0 did not expire or leave the index on the primary"
+                fail "field f0 did not expire on the primary"
             }
             wait_for_condition 50 100 {
-                [$replica hexists h f0] == 0 && [get_keys_with_volatile_items $replica] == 0
+                [$replica hexists h f0] == 0
             } else {
-                fail "field f0 did not expire or leave the index on the replica"
+                fail "field f0 did not expire on the replica"
             }
             assert_equal 19 [r hlen h]
             assert_equal 19 [$replica hlen h]

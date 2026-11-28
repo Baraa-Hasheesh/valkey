@@ -134,16 +134,7 @@ typedef struct {
     unsigned long expired; /* num keys expired */
     mstime_t ttl_sum;      /* sum of ttl for key with ttl not yet expired */
     int ttl_samples;       /* num keys with ttl not yet expired */
-
-    /* Entry-specific fields */
-    unsigned long max_entries;     /* Max number of entries (e.g. fields) to expire during this scan */
-    bool has_more_expired_entries; /* True if the hash likely has more fields to expire */
 } expireScanData;
-
-typedef struct activeExpireFieldIterator {
-    int current_db;
-    unsigned long cursor; /* Cursor for keys with volatile items (field-level TTL) */
-} activeExpireFieldIterator;
 
 void expireScanCallback(void *privdata, void *entry, int didx) {
     robj *val = entry;
@@ -162,25 +153,97 @@ void expireScanCallback(void *privdata, void *entry, int didx) {
     data->sampled++;
 }
 
-/* Expires up to `max_entries` fields from a hash with volatile fields.
- * Sets `has_more_expired_entries` if more remain. Updates stats. */
-void fieldExpireScanCallback(void *privdata, void *volaKey, int didx) {
-    expireScanData *data = privdata;
-    robj *o = volaKey;
-    serverAssert(o);
-    serverAssert(hashTypeHasVolatileFields(o));
+/* vsetRemoveExpired() callback of the FIELDS job: only records the popped hash. It must not touch the index. */
+static int fieldExpirePopCallback(void *entry, void *ctx) {
+    *(robj **)ctx = dbIndexUntag(entry);
+    return 1;
+}
 
-    data->has_more_expired_entries = false;
-    data->sampled++;
+static long long fieldExpireIndexGetExpiry(const void *entry) {
+    return hashTypeGetTrackedExpiry(dbIndexUntag(entry));
+}
 
-    if (bgIteration_isEntryInuse(o)) return;
+/* True when the front of the DB's index is due. An empty index has no front. */
+static bool fieldExpireIndexFrontIsDue(serverDb *db, mstime_t now) {
+    if (!db || !vsetIsValid(&db->volatile_items_by_expiry) || vsetIsEmpty(&db->volatile_items_by_expiry)) return false;
+    return vsetEstimatedEarliestExpiry(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry) <= now;
+}
 
-    mstime_t now = server.mstime;
-    size_t expired_fields = dbReclaimExpiredFields(o, data->db, now, data->max_entries, didx);
-    if (expired_fields) {
-        data->has_more_expired_entries = (expired_fields == data->max_entries);
-        data->expired++;
+/* Re-inserts the hashes held out of the index during a pass (see activeExpireFieldsDb) and frees the names. A
+ * hash is re-inserted only if it still exists, has volatile fields, and nobody re-added it meanwhile. */
+static void fieldExpireReinsertHeld(serverDb *db, sds *held, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        robj *found = dbFind(db, held[i]);
+        if (found && objectGetType(found) == OBJ_HASH && hashTypeHasVolatileFields(found) &&
+            hashTypeGetTrackedExpiry(found) == VOLATILE_TRACKED_NOT_INDEXED) {
+            dbIndexTrack(db, found);
+        }
+        sdsfree(held[i]);
     }
+    zfree(held);
+}
+
+/* Pops due hashes from the DB's index one at a time and reclaims their expired fields (at most 80 per visit).
+ * A popped hash is not in the index while it is reclaimed, so a post job that runs during the reclaim cannot find
+ * a stale index entry. Afterwards the key is looked up by name and re-inserted if it still has volatile fields.
+ * Hashes in use by a bgiteration or in an importing slot are re-queued at now + ACTIVE_EXPIRE_REQUEUE_MS.
+ * A hash whose pop reclaims nothing (its index estimate was early) is kept out of the index until the pass ends,
+ * so it neither spins the loop nor blocks the due hashes behind it.
+ * Returns true when the time limit was hit. 'visited' and 'reclaimed' count hashes. */
+bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, long *visited, long *reclaimed) {
+    sds *held = NULL;
+    size_t held_count = 0, held_cap = 0;
+    bool timelimit = false;
+
+    while (true) {
+        mstime_t now = server.mstime;
+        if (!fieldExpireIndexFrontIsDue(db, now)) break;
+
+        robj *o = NULL;
+        if (vsetRemoveExpired(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry, fieldExpirePopCallback, now, 1,
+                              &o) == 0 ||
+            o == NULL) {
+            break; /* The front estimate was due, but no hash is. */
+        }
+        (*visited)++;
+        server.stat_hfe_fields_visited++;
+        int didx = getKVStoreIndexForKey(objectGetKey(o));
+
+        /* Tests first, so a re-queued hash gets a single cache write. */
+        if (bgIteration_isEntryInuse(o) || kvstoreIsImporting(db->keys_with_volatile_items, didx)) {
+            server.stat_hfe_fields_requeued++;
+            dbIndexTrackAt(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
+        } else {
+            sds name = sdsdup(objectGetKey(o));
+            dbIndexTrackAt(db, o, VOLATILE_TRACKED_NOT_INDEXED);
+            size_t expired = dbReclaimExpiredFields(o, db, now, 80, didx);
+            if (expired) (*reclaimed)++;
+
+            /* The reclaim may have deleted the key, or a post job replaced or re-added it. */
+            robj *found = dbFind(db, name);
+            if (!found || objectGetType(found) != OBJ_HASH || !hashTypeHasVolatileFields(found) ||
+                hashTypeGetTrackedExpiry(found) != VOLATILE_TRACKED_NOT_INDEXED) {
+                sdsfree(name);
+            } else if (expired) {
+                dbIndexTrack(db, found);
+                sdsfree(name);
+            } else {
+                /* Nothing was due: hold it out of the index until the pass ends. */
+                if (held_count == held_cap) {
+                    held_cap = held_cap ? held_cap * 2 : 8;
+                    held = zrealloc(held, held_cap * sizeof(sds));
+                }
+                held[held_count++] = name;
+            }
+        }
+
+        if (elapsedUs(start) > (uint64_t)timelimit_us) {
+            timelimit = true;
+            break;
+        }
+    }
+    fieldExpireReinsertHeld(db, held, held_count);
+    return timelimit;
 }
 
 static int expireShouldSkipTableForSamplingCb(hashtable *ht) {
@@ -233,7 +296,17 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
         /* Don't start a fast cycle if the previous cycle did not exit
          * for time limit, unless the percentage of estimated stale keys is
          * too high. */
-        if (!state->timelimit_exit && *expired_stale_perc[jobType] < config_cycle_acceptable_stale) return 0;
+        if (jobType == FIELDS) {
+            if (!state->timelimit_exit) {
+                bool due = false;
+                for (int i = 0; i < server.created_db_count && !due; i++)
+                    due = fieldExpireIndexFrontIsDue(server.db[server.created_db_ids[i]], server.mstime);
+                if (!due) return 0;
+            }
+            server.stat_hfe_fields_fast_cycles++;
+        } else if (!state->timelimit_exit && *expired_stale_perc[jobType] < config_cycle_acceptable_stale) {
+            return 0;
+        }
     }
 
     /* We usually should test CRON_DBS_PER_CALL per iteration, with
@@ -269,9 +342,20 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
          * expired (for example by a module) is safe. */
         serverDb *db = server.db[server.created_db_ids[state->current_db++ % server.created_db_count]];
 
+        if (jobType == FIELDS) {
+            long visited = 0, reclaimed = 0;
+            if (db && activeExpireFieldsDb(db, start, timelimit_us, &visited, &reclaimed)) {
+                state->timelimit_exit = 1;
+                server.stat_expired_time_cap_reached_count++;
+            }
+            if (visited) dbs_performed++;
+            total_sampled += visited;
+            total_expired += reclaimed;
+            continue;
+        }
+
         data.ttl_sum = 0;
         data.ttl_samples = 0;
-        data.max_entries = keys_per_loop * 4;
         data.db = db;
 
         int db_done = 0; /* The scan of the current DB is done? */
@@ -281,24 +365,9 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
 
         kvstore *kvs = NULL;
         if (db) {
-            switch (jobType) {
-            case KEYS:
-                kvs = db->expires;
-                scan_cb = expireScanCallback;
-                time_check_mask = 0xf; /* For regular keys we can check the time condition every 16 loop iterations */
-                break;
-            case FIELDS:
-                kvs = db->keys_with_volatile_items;
-                scan_cb = fieldExpireScanCallback;
-                /* For field-level keys we check the time condition every loop iteration.
-                 * This is required since we might perform much more operation per single key with many fields.
-                 * Limiting the number of fields we scan in each field makes the overall process less efficient.
-                 * So we just perform more clock checks after each iteration. */
-                time_check_mask = 0x0;
-                break;
-            default:
-                serverPanic("Unknown active expiry job type %d.", jobType);
-            }
+            kvs = db->expires;
+            scan_cb = expireScanCallback;
+            time_check_mask = 0xf; /* For regular keys we can check the time condition every 16 loop iterations */
         }
 
         if (db && kvstoreSize(kvs)) dbs_performed++;
@@ -317,7 +386,7 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
 
             /* If there is nothing to expire try next DB ASAP. */
             if ((num = kvstoreSize(kvs)) == 0) {
-                db->expiry[jobType].avg_ttl = 0;
+                db->expiry.avg_ttl = 0;
                 break;
             }
             data.now = server.mstime;
@@ -345,11 +414,11 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
             int origin_ttl_samples = data.ttl_samples;
 
             while (data.sampled < num && checked_buckets < max_buckets) {
-                unsigned long cursor = db->expiry[jobType].cursor;
+                unsigned long cursor = db->expiry.cursor;
                 cursor = kvstoreScan(kvs, cursor, -1, -1, scan_cb,
                                      expireShouldSkipTableForSamplingCb, &data);
-                if (!data.has_more_expired_entries) db->expiry[jobType].cursor = cursor;
-                if (db->expiry[jobType].cursor == 0 && !data.has_more_expired_entries) {
+                db->expiry.cursor = cursor;
+                if (db->expiry.cursor == 0) {
                     db_done = 1;
                     break;
                 }
@@ -384,8 +453,8 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                     /* Do a simple running average with a few samples.
                      * We just use the current estimate with a weight of 2%
                      * and the previous estimate with a weight of 98%. */
-                    if (db->expiry[jobType].avg_ttl == 0) {
-                        db->expiry[jobType].avg_ttl = avg_ttl;
+                    if (db->expiry.avg_ttl == 0) {
+                        db->expiry.avg_ttl = avg_ttl;
                     } else {
                         /* The origin code is as follow.
                          * for (int i = 0; i < update_avg_ttl_times; i++) {
@@ -399,7 +468,7 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
                          *             = avg_ttl +  (db->avg_ttl - avg_ttl) * pow(0.98, update_avg_ttl_times)
                          * Notice that update_avg_ttl_times is between 1 and 16, we use a constant table
                          * to accelerate the calculation of pow(0.98, update_avg_ttl_times).*/
-                        db->expiry[jobType].avg_ttl = avg_ttl + (db->expiry[jobType].avg_ttl - avg_ttl) * avg_ttl_factor[update_avg_ttl_times - 1];
+                        db->expiry.avg_ttl = avg_ttl + (db->expiry.avg_ttl - avg_ttl) * avg_ttl_factor[update_avg_ttl_times - 1];
                     }
                     update_avg_ttl_times = 0;
                     data.ttl_sum = 0;

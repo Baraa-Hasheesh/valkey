@@ -993,6 +993,94 @@ class BgIterationTest : public ::testing::Test {
     }
 
 
+    /* Active field expiry of a hash held in use by a bgiteration (FIELDS loop, in-use form).
+     * String key 2 (db 0) is replaced by a hash before the iterator scans it, so the hold is on the
+     * hash itself. Its field f1 is due. activeExpireFieldsDb must requeue it at
+     * now + ACTIVE_EXPIRE_REQUEUE_MS and not reclaim it. After the hold ends, the next pass reclaims f1. */
+    void runInuseFieldsRequeue(bool as_hashtable) {
+        const int itemNum = 2;
+        const mstime_t field_ttl = 1000;
+        size_t saved_entries = server.hash_max_listpack_entries;
+        size_t saved_value = server.hash_max_listpack_value;
+        server.hash_max_listpack_entries = 128;
+        server.hash_max_listpack_value = 64;
+        monotonicInit();
+        /* The reclaim propagates an HDEL. An empty replica list keeps that a no-op here (shouldPropagate). */
+        server.replicas = listCreate();
+
+        serverDb *db = server.db[getDbFromItemNum(itemNum)];
+        db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, 0,
+                                                     KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+        vsetInit(&db->volatile_items_by_expiry);
+
+        /* Replace the string key with a hash of the same name, before the iterator scans it. */
+        simpleDelItem(itemNum);
+        robj *o = createHashObject();
+        bool expired = false;
+        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + field_ttl, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+        sds key = sdsnew(keyStr(itemNum));
+        o = objectSetKeyAndExpire(o, key, EXPIRY_NONE);
+        sdsfree(key);
+        kvstoreHashtableAdd(db->keys, 0, o);
+        dbIndexTrack(db, o);
+
+        bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_NONE, NULL,
+                                                      iteratorCleanupFn, PRIVDATA);
+        expectReadKey(it, 0);
+        expectReadKey(it, 1);
+
+        /* Item 2 is now scanned and held in use. */
+        dbEntry *de = getItem(itemNum);
+        ASSERT_EQ(de, o);
+        ASSERT_TRUE(bgIteration_isEntryInuse(de));
+
+        /* The clock is past the field's due time. The pass must requeue, not reclaim. */
+        server.mstime = mstime() + 2 * field_ttl;
+        long visited = 0, reclaimed = 0;
+        activeExpireFieldsDb(db, getMonotonicUs(), 1000000000LL, &visited, &reclaimed);
+        EXPECT_EQ(visited, 1);
+        EXPECT_EQ(reclaimed, 0);
+        EXPECT_EQ(hashTypeLength(o), 2u);
+        EXPECT_EQ(hashTypeGetTrackedExpiry(o), server.mstime + ACTIVE_EXPIRE_REQUEUE_MS);
+        EXPECT_TRUE(bgIteration_isEntryInuse(de));
+
+        /* End the hold: read the rest of the iteration. The held item is a hash, so it is read
+         * here with the checks of expectReadKey, but without its string-value matcher. */
+        bgIteration_feedIterators();
+        bgIteratorItem *item = bgIteratorRead(it);
+        bgIteration_feedIterators();
+        ASSERT_EQ(item->type, BGITERATOR_ITEM_DBENTRY);
+        EXPECT_EQ(item->dbid, getDbFromItemNum(itemNum));
+        EXPECT_FALSE(item->u.dbe.is_cloned);
+        EXPECT_EQ(item->u.dbe.de, de);
+        expectReadKeySequence(it, itemNum + 1, LAST_ITEM);
+        expectReadComplete(it);
+        EXPECT_FALSE(bgIteration_isEntryInuse(de));
+
+        /* The hold has ended and the requeue time has passed, so the next pass reclaims f1. */
+        server.mstime += ACTIVE_EXPIRE_REQUEUE_MS + 1;
+        visited = 0;
+        reclaimed = 0;
+        activeExpireFieldsDb(db, getMonotonicUs(), 1000000000LL, &visited, &reclaimed);
+        EXPECT_EQ(visited, 1);
+        EXPECT_EQ(reclaimed, 1);
+        EXPECT_EQ(hashTypeLength(o), 1u);
+
+        /* Release the index, as HfeIndexTest::TearDown does. The keyspace frees the hash. */
+        vsetClear(&db->volatile_items_by_expiry);
+        kvstoreHashtableDelete(db->keys_with_volatile_items, 0, objectGetKey(o));
+        vsetRelease(&db->volatile_items_by_expiry);
+        kvstoreRelease(db->keys_with_volatile_items);
+        db->keys_with_volatile_items = NULL;
+        server.hash_max_listpack_entries = saved_entries;
+        server.hash_max_listpack_value = saved_value;
+        listRelease(server.replicas);
+        server.replicas = NULL;
+    }
+
+
     // Simulate execution of a SWAPDB command
     void simulateSwapDB(int dbid0, int dbid1) {
         char dbStr[2] = {0};
@@ -3551,4 +3639,15 @@ TEST_F(BgIterationTest, queueTargetGrowsWithExpeditedKeysWaiting) {
     EXPECT_GT(status.queue_length_target, target);
 
     expectAnythingCleanup(it);
+}
+
+
+// FIELDS loop: a hash held in use by a bgiteration is requeued, then reclaimed after the hold ends.
+TEST_F(BgIterationTest, FieldsLoopRequeuesInuseListpackHash) {
+    runInuseFieldsRequeue(false);
+}
+
+
+TEST_F(BgIterationTest, FieldsLoopRequeuesInuseHashtableHash) {
+    runInuseFieldsRequeue(true);
 }

@@ -2956,6 +2956,9 @@ void resetServerStats(void) {
     server.stat_active_defrag_key_hits = 0;
     server.stat_active_defrag_key_misses = 0;
     server.stat_active_defrag_scanned = 0;
+    server.stat_hfe_fields_visited = 0;
+    server.stat_hfe_fields_requeued = 0;
+    server.stat_hfe_fields_fast_cycles = 0;
     server.stat_hfe_index_defrag_visits = 0;
     server.stat_total_active_defrag_time = 0;
     server.stat_last_active_defrag_time = 0;
@@ -7245,7 +7248,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
 
             if (keys || vkeys) {
                 info = sdscatprintf(info, "db%d:keys=%lld,expires=%lld,avg_ttl=%lld,keys_with_volatile_items=%lld\r\n", db->id, keys, vkeys,
-                                    db->expiry[KEYS].avg_ttl, keysvitems);
+                                    db->expiry.avg_ttl, keysvitems);
             }
         }
     }
