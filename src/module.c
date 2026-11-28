@@ -5707,7 +5707,7 @@ int VM_HashSet(ValkeyModuleKey *key, int flags, ...) {
         }
     }
     dbUpdateObjectWithVolatileItemsTracking(key->db, key->value, had_volatile, tracked_before,
-                                            VOLATILE_HINT_UNKNOWN);
+                                            VOLATILE_HINT_NONE);
     va_end(ap);
     moduleDelKeyIfEmpty(key);
     if (count == 0) errno = ENOENT;

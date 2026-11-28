@@ -184,9 +184,9 @@ start_server {tags {"hashexpire external:skip"}} {
     }
 }
 
-# Round 2: the FIELDS loop counters from DEBUG HFE-FIELDS-STATS (C1). The reply is a
-# map of visited, requeued, and fast_cycles, monotonic since startup or the last
-# CONFIG RESETSTAT. These tests fail until C1 is merged.
+# The FIELDS loop counters from DEBUG HFE-FIELDS-STATS. The reply is a map of
+# visited, requeued, and fast_cycles, monotonic since startup or the last
+# CONFIG RESETSTAT.
 proc fields_loop_stats {r} {
     if {[catch {$r debug hfe-fields-stats} res]} {
         fail "DEBUG HFE-FIELDS-STATS is not available: $res"

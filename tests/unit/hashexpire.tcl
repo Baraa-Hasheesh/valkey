@@ -6583,3 +6583,73 @@ start_server {tags {"hashexpire external:skip"}} {
     # Restore the default listpack limit for the tests after this block.
     r config set hash-max-listpack-entries 512
 }
+
+# Active field reclaim must send the same commands to replicas and to the AOF:
+# HDEL for each reclaimed field while the hash keeps fields, then HDEL and the
+# key deletion when the last field goes.
+start_server {tags {"hashexpire aof needs:repl needs:debug external:skip"} overrides {appendonly yes appendfsync always}} {
+    # Make one field due and wait until active expiry has reclaimed it.
+    proc reclaim_field {key field} {
+        set before [s expired_fields]
+        r hpexpire $key 1 FIELDS 1 $field
+        wait_for_condition 500 10 {
+            [s expired_fields] == $before + 1
+        } else {
+            fail "Active expiry did not reclaim $key $field"
+        }
+    }
+
+    foreach {encoding max_entries} {listpack 128 hashtable 0} {
+        test "Active field reclaim of one hash propagates the same commands to replicas and the AOF - $encoding" {
+            r flushall
+            r config set hash-max-listpack-entries $max_entries
+            r bgrewriteaof
+            waitForBgrewriteaof r
+            set repl [attach_to_replication_stream]
+
+            r hsetex h PX 100000000 FIELDS 3 f1 v1 f2 v2 f3 v3
+            r hset h f4 v4
+            r hexpire h 100000 FIELDS 1 f4
+            assert_encoding $encoding h
+            reclaim_field h f1
+            reclaim_field h f4
+            reclaim_field h f2
+            assert_equal {f3} [r hkeys h]
+            reclaim_field h f3
+            assert_equal 0 [r exists h]
+            r set marker 1
+
+            set expected {
+                {select *}
+                {hsetex h PXAT * FIELDS 3 f1 v1 f2 v2 f3 v3}
+                {hset h f4 v4}
+                {hpexpireat h * FIELDS 1 f4}
+                {hpexpireat h * FIELDS 1 f1}
+                {hdel h f1}
+                {hpexpireat h * FIELDS 1 f4}
+                {hdel h f4}
+                {hpexpireat h * FIELDS 1 f2}
+                {hdel h f2}
+                {hpexpireat h * FIELDS 1 f3}
+                {multi}
+                {hdel h f3}
+                {unlink h}
+                {exec}
+                {set marker 1}
+            }
+            assert_replication_stream $repl $expected
+            close_replication_stream $repl
+
+            set aof [get_last_incr_aof_path r]
+            assert_aof_content $aof $expected
+            # Nothing follows the marker.
+            set fp [open $aof r]
+            fconfigure $fp -translation binary
+            for {set j 0} {$j < [llength $expected]} {incr j} { read_from_aof $fp }
+            assert_equal {} [read_from_aof $fp]
+            close $fp
+        }
+    }
+
+    r config set hash-max-listpack-entries 512
+}

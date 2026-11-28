@@ -201,11 +201,14 @@ bool hfeIndexCacheAllowed(robj *o, long long cache) {
  * iteration): an expiry (>= 0) is the smallest one written to a field of this hash, VOLATILE_HINT_NONE means no
  * expiry was written, VOLATILE_HINT_UNKNOWN means the caller cannot tell.
  *  A. indexed listpack, expiry hint: move to the hint when it is earlier than the cache. Removing or raising an
- *     expiry keeps the cache, which stays a lower bound. A NONE hint does nothing.
+ *     expiry keeps the cache, which stays a lower bound.
+ *  A2. indexed, NONE hint (either encoding): nothing. A write that sets no expiry only adds a field without one or
+ *     removes an expiry, which never lowers the earliest-expiry estimate, and a listpack to hashtable conversion
+ *     carries the exact minimum, which the first vset bucket reproduces.
  *  B. not indexed but had volatile fields (popped or held hash): scan.
  *  C. transition on a listpack with an expiry hint: every volatile field was written by this command, so the hint
  *     is the exact minimum. Add at the hint.
- *  D. anything else (hashtable, UNKNOWN, a transition with NONE): scan. For a hashtable the estimate may be below
+ *  D. anything else (hashtable with an expiry hint, UNKNOWN, a transition with NONE): scan. For a hashtable the estimate may be below
  *     the real minimum, so a written hint could disagree with what DEBUG HFE-INDEX-CHECK compares it with. */
 void dbUpdateObjectWithVolatileItemsTracking(serverDb *db,
                                              robj *o,
@@ -226,7 +229,7 @@ void dbUpdateObjectWithVolatileItemsTracking(serverDb *db,
                                                    dbIndexTag(o), cache, hint);
                     serverAssert(updated);
                 }
-            } else if (!(listpack && hint == VOLATILE_HINT_NONE)) {
+            } else if (hint != VOLATILE_HINT_NONE) {
                 dbIndexTrack(db, o);
             }
         } else if (!had_volatile && listpack && has_expiry_hint) {

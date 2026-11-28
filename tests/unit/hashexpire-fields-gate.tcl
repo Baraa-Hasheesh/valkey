@@ -253,4 +253,40 @@ start_server {tags {"hashexpire external:skip"}} {
         assert_equal 200 [r dbsize]
         assert_equal OK [r debug hfe-index-check]
     }
+
+    test {FIELDS gate: a due field in a hashtable field-set child of more than 2048 entries is reclaimed within the straddle slack} {
+        r flushall
+        r debug set-active-expire 1
+        hfe_gate_align_to_window_start
+        set ws [expr {[hfe_gate_now_ms] & ~8191}]
+        # 2100 fields in one 16 ms bin near the window end make a hashtable
+        # child keyed ws + 8016 that cannot split, larger than
+        # VSET_STRADDLE_WALK_MIN_SIZE (2048), so its walk is gated while the
+        # window is open.
+        set args [list h1 PXAT [expr {$ws + 8000}] FIELDS 2100]
+        for {set i 0} {$i < 2100} {incr i} {
+            lappend args f$i v
+        }
+        r hsetex {*}$args
+        # An early field in the same window joins that child and becomes its
+        # earliest entry. The window end is about 7000 ms after its expiry.
+        set expiry [expr {$ws + 1000}]
+        set before [hfe_gate_expired_fields]
+        r hsetex h1 PXAT $expiry FIELDS 1 due v
+        assert {[hfe_gate_now_ms] < $expiry}
+        # Poll the stat (HEXISTS would lazily expire the field) until the due
+        # field is reclaimed, up to 2000 ms past the window end.
+        while {[hfe_gate_expired_fields] == $before && [hfe_gate_now_ms] < $ws + 8192 + 2000} {
+            after 10
+        }
+        set lag [expr {[hfe_gate_now_ms] - $expiry}]
+        if {$::verbose} { puts "straddle child reclaim lag: $lag ms" }
+        # The child is walked once its earliest entry is overdue by
+        # VSET_STRADDLE_WALK_SLACK (4096 ms), well before the window end.
+        if {[hfe_gate_expired_fields] != $before + 1 || $lag > 4096 + 1000} {
+            fail "due field in a >2048-entry hashtable child reclaimed late: expired=[expr {[hfe_gate_expired_fields] - $before}], lag=$lag ms after expiry, window end at [expr {$ws + 8016 - $expiry}] ms after expiry"
+        }
+        assert_equal 2100 [r hlen h1]
+        assert_equal OK [r debug hfe-index-check]
+    }
 }
