@@ -361,6 +361,15 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         old = *oldref;
     }
 
+    /* If overwriting a hash object, un-track the keyspace robj from the volatile items tracking and the index
+     * before the swap. The index holds this robj, and the swap moves the payload and its cache to the other
+     * object, so the cache must be read first. */
+    if (old->type == OBJ_HASH && hashTypeHasVolatileFields(old)) {
+        long long tracked_before = hashTypeGetTrackedExpiry(old);
+        bool removed = dbIndexRemove(db, old, tracked_before);
+        serverAssert(removed);
+    }
+
     if ((old->refcount == 1 && old->encoding != OBJ_ENCODING_EMBSTR) &&
         (val->refcount == 1 && val->encoding != OBJ_ENCODING_EMBSTR)) {
         /* Keep old object in the database. Just swap it's ptr, type and
@@ -393,13 +402,6 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         }
     }
 
-    /* If overwriting a hash object, un-track it from the volatile items tracking if it contains volatile items.*/
-    if (old->type == OBJ_HASH && hashTypeHasVolatileFields(old)) {
-        /* Some commands create a new value (with NO key) and use setKey to change the value of an existing key.
-         * In this case the old can be replaced with the provided value and be left without a key
-         * however it is still a hashObject with optional volatile items and we need to untrack it. */
-        dbUntrackKeyWithVolatileItems(db, old->hasembkey ? old : new);
-    }
     /* If the new object is a hash with volatile items we need to track it again */
     dbTrackKeyWithVolatileItems(db, new);
 
@@ -664,6 +666,15 @@ void dbIndexMarkNotIndexed(serverDb *db, robj *o) {
     hashTypeSetTrackedExpiry(o, VOLATILE_TRACKED_NOT_INDEXED);
 }
 
+/* Replace the index entry of a hash that moved from 'old' to 'new' (realloc or defrag). The payload and its cache
+ * moved with it, 'tracked' is the cache read before the move. The old pointer is never dereferenced. Does nothing
+ * when 'tracked' is the sentinel. */
+void dbIndexReplaceReallocated(serverDb *db, robj *oldo, robj *newo, long long tracked) {
+    if (tracked == VOLATILE_TRACKED_NOT_INDEXED || oldo == newo) return;
+    bool updated = hfeIndexUpdate(db->volatile_items_by_expiry, oldo, newo, tracked, tracked);
+    serverAssert(updated);
+}
+
 /* Reset the expiry tracking state of a database.
  *
  * This clears the `expiry` array, which holds per-expiry-type
@@ -702,6 +713,9 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
             kvstoreEmpty(dbarray[j]->keys, callback);
             kvstoreEmpty(dbarray[j]->expires, callback);
             kvstoreEmpty(dbarray[j]->keys_with_volatile_items, callback);
+            /* The DB stays in use, so replace the index with an empty one. */
+            hfeIndexRelease(dbarray[j]->volatile_items_by_expiry);
+            dbarray[j]->volatile_items_by_expiry = hfeIndexCreate();
         }
         /* Because all keys of database are removed, reset average ttl. */
         resetDbExpiryState(dbarray[j]);
@@ -788,6 +802,7 @@ void discardTempDb(serverDb **tempDb) {
             kvstoreRelease(tempDb[i]->keys);
             kvstoreRelease(tempDb[i]->expires);
             kvstoreRelease(tempDb[i]->keys_with_volatile_items);
+            hfeIndexRelease(tempDb[i]->volatile_items_by_expiry);
 
             /* These are expected to be empty on temporary databases */
             serverAssert(dictSize(tempDb[i]->blocking_keys) == 0);
@@ -1902,12 +1917,14 @@ int dbSwapDatabases(int id1, int id2) {
     db1->keys = db2->keys;
     db1->expires = db2->expires;
     db1->keys_with_volatile_items = db2->keys_with_volatile_items;
+    db1->volatile_items_by_expiry = db2->volatile_items_by_expiry;
     copyDbExpiry(db1, db2);
 
 
     db2->keys = aux.keys;
     db2->expires = aux.expires;
     db2->keys_with_volatile_items = aux.keys_with_volatile_items;
+    db2->volatile_items_by_expiry = aux.volatile_items_by_expiry;
     copyDbExpiry(db2, &aux);
 
     /* Now we need to handle clients blocked on lists: as an effect
@@ -1953,11 +1970,13 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
         activedb->keys = newdb->keys;
         activedb->expires = newdb->expires;
         activedb->keys_with_volatile_items = newdb->keys_with_volatile_items;
+        activedb->volatile_items_by_expiry = newdb->volatile_items_by_expiry;
         copyDbExpiry(activedb, newdb);
 
         newdb->keys = aux.keys;
         newdb->expires = aux.expires;
         newdb->keys_with_volatile_items = aux.keys_with_volatile_items;
+        newdb->volatile_items_by_expiry = aux.volatile_items_by_expiry;
         copyDbExpiry(newdb, &aux);
 
         /* Now we need to handle clients blocked on lists: as an effect
@@ -2040,8 +2059,13 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     val = *valref;
     long long old_when = objectGetExpire(val);
 
+    /* Read the index cache before the realloc, the old pointer must not be read after it. */
+    long long tracked = VOLATILE_TRACKED_NOT_INDEXED;
+    if (objectGetType(val) == OBJ_HASH && hashTypeHasVolatileFields(val)) tracked = hashTypeGetTrackedExpiry(val);
+
     robj *newval = objectSetExpire(val, when);
     if (objectGetType(newval) == OBJ_HASH && hashTypeHasVolatileFields(newval)) {
+        dbIndexReplaceReallocated(db, val, newval, tracked);
         /* Replace the pointer in the keys_with_volatile_items table without accessing the old pointer. */
         int dict_index = getKVStoreIndexUsingCachedSlot(objectGetKey(newval));
         hashtable *volatile_items_ht = kvstoreGetHashtable(db->keys_with_volatile_items, dict_index);
