@@ -2956,6 +2956,7 @@ void resetServerStats(void) {
     server.stat_active_defrag_key_hits = 0;
     server.stat_active_defrag_key_misses = 0;
     server.stat_active_defrag_scanned = 0;
+    server.stat_hfe_index_defrag_visits = 0;
     server.stat_total_active_defrag_time = 0;
     server.stat_last_active_defrag_time = 0;
     server.stat_fork_time = 0;

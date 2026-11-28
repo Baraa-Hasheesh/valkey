@@ -2026,6 +2026,7 @@ struct valkeyServer {
     long long stat_active_defrag_key_hits;                 /* number of keys with moved allocations */
     long long stat_active_defrag_key_misses;               /* number of keys scanned and not moved */
     long long stat_active_defrag_scanned;                  /* number of dictEntries scanned */
+    long long stat_hfe_index_defrag_visits;                /* number of vsetScanDefrag calls on the HFE index */
     long long stat_total_active_defrag_time;               /* Total time memory fragmentation over the limit, unit us */
     monotime stat_last_active_defrag_time;                 /* Timestamp of current active defrag start */
     size_t stat_peak_memory;                               /* Max used memory record */

@@ -51,4 +51,8 @@ void hfeIndexStats(hfeIndex *idx, size_t *entries, size_t *bytes);
  * during the walk. */
 void hfeIndexIterate(hfeIndex *idx, hfeIndexVisitFunc fn, void *ctx);
 
+/* One defrag step from 'cursor', where 'defragfn' is the allocator that moves the index's own nodes. Returns the next
+ * cursor, 0 when the walk is done. The caller passes activeDefragAlloc, a test passes its own allocator. */
+size_t hfeIndexDefragStep(hfeIndex *idx, size_t cursor, void *(*defragfn)(void *));
+
 #endif

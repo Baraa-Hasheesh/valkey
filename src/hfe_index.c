@@ -55,3 +55,7 @@ void hfeIndexIterate(hfeIndex *idx, hfeIndexVisitFunc fn, void *ctx) {
     }
     vsetResetIterator(&it);
 }
+
+size_t hfeIndexDefragStep(hfeIndex *idx, size_t cursor, void *(*defragfn)(void *)) {
+    return vsetScanDefrag(&idx->set, cursor, defragfn);
+}
