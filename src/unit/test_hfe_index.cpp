@@ -1,0 +1,458 @@
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include "generated_wrappers.hpp"
+
+extern "C" {
+#include "server.h"
+}
+
+/* Per-DB volatile-items index (db->volatile_items_by_expiry) and its helpers
+ * dbIndexTrack, dbIndexTrackAt, dbIndexUntrack and dbIndexUntrackAt (db.c), and
+ * the read-only consistency check hfeIndexCheckDb (debug.c).
+ * Each test creates its own DB and frees it in TearDown. The fixture gives the
+ * hashes real listpack limits, as test_t_path_hash.cpp does. */
+#define HFE_IDX_TTL 60000LL
+#define HFE_IDX_SLACK 5000LL
+#define HFE_IDX_SWEEP_N 10000
+
+/* hashTypeDelete and objectSetKeyAndExpire copy what they keep, so the caller
+ * frees the sds it passes. */
+static bool hashTypeDeleteName(robj *o, const char *name) {
+    sds field = sdsnew(name);
+    bool deleted = hashTypeDelete(o, field);
+    sdsfree(field);
+    return deleted;
+}
+
+static robj *objectSetKeyNameAndExpire(robj *o, const char *name, long long expire) {
+    sds key = sdsnew(name);
+    o = objectSetKeyAndExpire(o, key, expire);
+    sdsfree(key);
+    return o;
+}
+
+class HfeIndexTest : public ::testing::Test {
+  protected:
+    size_t saved_entries;
+    size_t saved_value;
+    serverDb *db;
+    robj *objs[4];
+    int nobjs;
+
+    void SetUp() override {
+        saved_entries = server.hash_max_listpack_entries;
+        saved_value = server.hash_max_listpack_value;
+        server.hash_max_listpack_entries = 128;
+        server.hash_max_listpack_value = 64;
+        db = createDatabase(0);
+        nobjs = 0;
+    }
+
+    void TearDown() override {
+        /* Empty the index first, so no entry refers to a freed hash. */
+        vsetClear(&db->volatile_items_by_expiry);
+        for (int i = 0; i < nobjs; i++) {
+            kvstoreHashtableDelete(db->keys_with_volatile_items, 0, objectGetKey(objs[i]));
+            decrRefCount(objs[i]);
+        }
+        /* Release the index here. The DB is freed by hand, as discardTempDb
+         * does for a temp DB, without emptyDbStructure. */
+        vsetRelease(&db->volatile_items_by_expiry);
+        kvstoreRelease(db->keys);
+        kvstoreRelease(db->expires);
+        kvstoreRelease(db->keys_with_volatile_items);
+        dictRelease(db->blocking_keys);
+        dictRelease(db->blocking_keys_unblock_on_nokey);
+        dictRelease(db->ready_keys);
+        dictRelease(db->watched_keys);
+        zfree(db);
+        server.hash_max_listpack_entries = saved_entries;
+        server.hash_max_listpack_value = saved_value;
+    }
+
+    /* Creates a hash named key with one non-volatile field "p" and one
+     * volatile field "f1" at now + HFE_IDX_TTL. The hashtable form converts
+     * the listpack after both fields are set. */
+    robj *newHash(const char *key, bool as_hashtable) {
+        robj *o = createHashObject();
+        bool expired = false;
+        hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + HFE_IDX_TTL, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+        if (as_hashtable) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+        o = objectSetKeyNameAndExpire(o, key, EXPIRY_NONE);
+        objs[nobjs++] = o;
+        return o;
+    }
+
+    bool inKvstore(robj *o) {
+        void *found = NULL;
+        return kvstoreHashtableFind(db->keys_with_volatile_items, 0, objectGetKey(o), &found);
+    }
+
+    /* The check must pass. */
+    void expectCheckOk(void) {
+        sds err = hfeIndexCheckDb(db);
+        EXPECT_TRUE(err == NULL);
+        if (err) {
+            ADD_FAILURE() << err;
+            sdsfree(err);
+        }
+    }
+
+    /* The check must fail, and its message must contain both needle strings. */
+    void expectCheckFails(const char *needle) {
+        sds err = hfeIndexCheckDb(db);
+        if (!err) {
+            ADD_FAILURE() << "check passed, expected a failure containing " << needle;
+            return;
+        }
+        EXPECT_TRUE(strstr(err, "HFE-INDEX-CHECK") != NULL) << err;
+        EXPECT_TRUE(strstr(err, needle) != NULL) << err;
+        sdsfree(err);
+    }
+};
+
+/* Scenario 11: a new DB has an empty index, and the fixture frees it. */
+TEST_F(HfeIndexTest, NewDbIndexIsEmpty) {
+    EXPECT_TRUE(vsetIsEmpty(&db->volatile_items_by_expiry));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+}
+
+/* Scenario 1, listpack form: one entry, cache near now + HFE_IDX_TTL. */
+TEST_F(HfeIndexTest, TrackListpackAddsOneEntryWithCache) {
+    robj *o = newHash("h1", false);
+    long long now = mstime();
+    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
+    dbIndexTrack(db, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_TRUE(inKvstore(o));
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    EXPECT_NE(tracked, VOLATILE_TRACKED_NOT_INDEXED);
+    EXPECT_GE(tracked, now + HFE_IDX_TTL - HFE_IDX_SLACK);
+    EXPECT_LE(tracked, now + HFE_IDX_TTL + HFE_IDX_SLACK);
+    expectCheckOk();
+}
+
+/* Scenario 1, hashtable form: one entry, cache set and not the sentinel. */
+TEST_F(HfeIndexTest, TrackHashtableAddsOneEntryWithCache) {
+    robj *o = newHash("h1", true);
+    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
+    dbIndexTrack(db, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_TRUE(inKvstore(o));
+    EXPECT_NE(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    expectCheckOk();
+}
+
+/* Scenario 2: a second track on the same hash changes nothing. */
+TEST_F(HfeIndexTest, TrackTwiceIsIdempotent) {
+    robj *o = newHash("h1", false);
+    dbIndexTrack(db, o);
+    long long before = hashTypeGetTrackedExpiry(o);
+    dbIndexTrack(db, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), before);
+    EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Scenario 3: the field TTL is moved earlier. The track repositions the entry
+ * and the cache follows the new earliest expiry. The entry must be filed under
+ * the new expiry, which dbIndexUntrackAt proves: removal by the new cache works
+ * only if the vset holds the entry at that position. */
+TEST_F(HfeIndexTest, TrackAfterEarlierMoveUpdatesCache) {
+    robj *o = newHash("h1", false);
+    dbIndexTrack(db, o);
+    long long now = mstime();
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), now + 30000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexTrack(db, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    EXPECT_GE(tracked, now + 30000 - HFE_IDX_SLACK);
+    EXPECT_LE(tracked, now + 30000 + HFE_IDX_SLACK);
+    expectCheckOk();
+    EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+}
+
+/* Scenario 3, ordering: after B's earlier move, B is the first entry in the
+ * index (A is at now + HFE_IDX_TTL, B moved from 90000 to 30000). */
+TEST_F(HfeIndexTest, TrackEarlierMoveFilesEntryFirst) {
+    robj *a = newHash("hA", false);
+    dbIndexTrack(db, a);
+    robj *b = newHash("hB", false);
+    bool expired = false;
+    hashTypeSet(b, sdsnew("f1"), sdsnew("v1"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexTrack(db, b);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 2u);
+    hashTypeSet(b, sdsnew("f1"), sdsnew("v1"), mstime() + 30000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexTrack(db, b);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 2u);
+
+    vsetIterator it;
+    void *entry = NULL;
+    vsetInitIterator(&db->volatile_items_by_expiry, &it);
+    bool got = vsetNext(&it, &entry);
+    vsetResetIterator(&it);
+    ASSERT_TRUE(got);
+    EXPECT_EQ(dbIndexUntag(entry), b);
+    expectCheckOk();
+}
+
+/* Scenario 4: the field TTL is moved later. The track changes nothing, and the
+ * cache stays earlier than the new field expiry, which the check allows. */
+TEST_F(HfeIndexTest, TrackAfterLaterMoveKeepsCache) {
+    robj *o = newHash("h1", false);
+    dbIndexTrack(db, o);
+    long long before = hashTypeGetTrackedExpiry(o);
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexTrack(db, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), before);
+    expectCheckOk();
+}
+
+/* Scenario 5, listpack: two volatile fields. The captured cache is passed to
+ * the untrack made by the write that drops the last volatile field. */
+TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldListpack) {
+    robj *o = newHash("h1", false);
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexTrack(db, o);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+
+    EXPECT_TRUE(hashTypeDeleteName(o, "f1"));
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    EXPECT_TRUE(hashTypeDeleteName(o, "f2"));
+    EXPECT_FALSE(hashTypeHasVolatileFields(o));
+    EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
+
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    EXPECT_FALSE(inKvstore(o));
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    expectCheckOk();
+}
+
+/* Scenario 5, hashtable: after the last volatile field is removed, the index is
+ * empty and the cache reads as the sentinel. */
+TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldHashtable) {
+    robj *o = newHash("h1", true);
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexTrack(db, o);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+
+    EXPECT_TRUE(hashTypeDeleteName(o, "f1"));
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    EXPECT_TRUE(hashTypeDeleteName(o, "f2"));
+    EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
+
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    EXPECT_FALSE(inKvstore(o));
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    expectCheckOk();
+}
+
+/* Scenario 5, hashtable, the write-back case: the untrack runs while the hash
+ * still has volatile fields, so the helper writes the sentinel back. The hash
+ * leaves the kvstore and the index, keeps its volatile fields, and reads as the
+ * sentinel. */
+TEST_F(HfeIndexTest, UntrackWithVolatileFieldsLeftWritesSentinel) {
+    robj *o = newHash("h1", true);
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f2"), sdsnew("v2"), mstime() + 90000, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexTrack(db, o);
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    ASSERT_NE(tracked, VOLATILE_TRACKED_NOT_INDEXED);
+
+    EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    EXPECT_FALSE(inKvstore(o));
+    EXPECT_TRUE(hashTypeHasVolatileFields(o));
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    expectCheckOk();
+}
+
+/* Scenario 6: dbIndexUntrackAt with a tracked value that is not in the index
+ * returns false and does not assert, and the index keeps its entries. The
+ * expiry only selects the bucket: within a bucket vset matches the entry by
+ * pointer (removeFromBucket_SINGLE and _VECTOR in vset.c). So a wrong expiry
+ * is only detected for a hash that is not in the index at all, which is the
+ * case tested here. Hash A is indexed. Hash B is not, and it is untracked
+ * with A's value. */
+TEST_F(HfeIndexTest, UntrackAtNonIndexedHashReturnsFalse) {
+    robj *a = newHash("hA", false);
+    dbIndexTrack(db, a);
+    long long tracked_a = hashTypeGetTrackedExpiry(a);
+    robj *b = newHash("hB", false);
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_FALSE(dbIndexUntrackAt(db, b, tracked_a));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(a), tracked_a);
+}
+
+/* Scenario 6, the other case: a hash that was never indexed. The untrack with
+ * a non-sentinel value returns false, and the index stays empty. */
+TEST_F(HfeIndexTest, UntrackAtUnindexedHashReturnsFalse) {
+    robj *o = newHash("h1", false);
+    EXPECT_FALSE(dbIndexUntrackAt(db, o, 12345));
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+}
+
+/* dbIndexUntrack (no explicit cache): removes the hash from the kvstore and the
+ * index using its own cache. */
+TEST_F(HfeIndexTest, UntrackUsesOwnCache) {
+    robj *o = newHash("h1", true);
+    dbIndexTrack(db, o);
+    dbIndexUntrack(db, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    EXPECT_FALSE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Scenario 7: a hashtable hash that lost its volatile fields (cache is the
+ * sentinel) goes back into the index when it gets a volatile field again. */
+TEST_F(HfeIndexTest, TrackAgainAfterLosingVolatileFields) {
+    robj *o = newHash("h1", true);
+    dbIndexTrack(db, o);
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    EXPECT_TRUE(hashTypeDeleteName(o, "f1"));
+    EXPECT_TRUE(dbIndexUntrackAt(db, o, tracked));
+    ASSERT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+
+    bool expired = false;
+    hashTypeSet(o, sdsnew("f3"), sdsnew("v3"), mstime() + HFE_IDX_TTL, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    dbIndexTrack(db, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_NE(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    EXPECT_TRUE(inKvstore(o));
+    expectCheckOk();
+}
+
+/* Scenario 8, sentinel side: dbIndexTrackAt with the sentinel puts a volatile
+ * hash in the kvstore and writes the sentinel, and it is not in the index. */
+TEST_F(HfeIndexTest, TrackAtSentinelLeavesHashOutOfIndex) {
+    robj *o = newHash("h1", false);
+    dbIndexTrackAt(db, o, VOLATILE_TRACKED_NOT_INDEXED);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    EXPECT_TRUE(inKvstore(o));
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+}
+
+/* Scenario 8, sentinel side, negative: a volatile hash left at the sentinel is
+ * not in the index, so the check reports it by key name. */
+TEST_F(HfeIndexTest, CheckReportsVolatileHashAtSentinel) {
+    robj *o = newHash("h1", false);
+    dbIndexTrackAt(db, o, VOLATILE_TRACKED_NOT_INDEXED);
+    expectCheckFails("h1");
+}
+
+/* Scenario 8, sentinel side, positive: a hash with no volatile fields that is in
+ * the kvstore with the sentinel cache passes the check. The field is deleted
+ * first, because dbIndexTrackAt asserts the hash is volatile. */
+TEST_F(HfeIndexTest, CheckAcceptsNonVolatileHashWithSentinel) {
+    robj *o = createHashObject();
+    bool expired = false;
+    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+    o = objectSetKeyNameAndExpire(o, "h1", EXPIRY_NONE);
+    objs[nobjs++] = o;
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
+    kvstoreHashtableAdd(db->keys_with_volatile_items, 0, o);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+    expectCheckOk();
+}
+
+/* Scenario 8, expiry side: dbIndexTrackAt with a real expiry adds one entry
+ * whose cache is that expiry. The expiry is the field's own expiry, so the cache
+ * is not later than the bound. */
+TEST_F(HfeIndexTest, TrackAtExpiryAddsEntryWithGivenCache) {
+    robj *o = newHash("h1", false);
+    long long expiry = hashTypeGetEarliestExpiry(o);
+    dbIndexTrackAt(db, o, expiry);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 1u);
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), expiry);
+    expectCheckOk();
+}
+
+/* Scenario 9(a): a volatile hash in the kvstore but not in the index is
+ * reported with its key name. */
+TEST_F(HfeIndexTest, CheckReportsVolatileHashMissingFromIndex) {
+    robj *o = newHash("h1", false);
+    hashTypeSetTrackedExpiry(o, VOLATILE_TRACKED_NOT_INDEXED);
+    kvstoreHashtableAdd(db->keys_with_volatile_items, 0, o);
+    long long before = hashTypeGetTrackedExpiry(o);
+    size_t size_before = vsetSize(&db->volatile_items_by_expiry);
+    expectCheckFails("h1");
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), before);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), size_before);
+}
+
+/* Scenario 9(b): an index entry whose hash is gone from the kvstore is reported.
+ * The check does not dereference the entry, so the message names the pointer,
+ * not a key. The check leaves the index and the cache unchanged. */
+TEST_F(HfeIndexTest, CheckReportsIndexEntryWithoutKvstoreHash) {
+    robj *o = newHash("h1", false);
+    dbIndexTrack(db, o);
+    long long before = hashTypeGetTrackedExpiry(o);
+    size_t size_before = vsetSize(&db->volatile_items_by_expiry);
+    kvstoreHashtableDelete(db->keys_with_volatile_items, 0, objectGetKey(o));
+    expectCheckFails("index entry");
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), before);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), size_before);
+}
+
+/* Scenario 9(c): a cache later than the earliest field expiry is reported
+ * (the check is strict in this task). The check leaves the cache unchanged. */
+TEST_F(HfeIndexTest, CheckReportsCacheLaterThanBound) {
+    robj *o = newHash("h1", false);
+    dbIndexTrack(db, o);
+    long long tracked = hashTypeGetTrackedExpiry(o);
+    ASSERT_TRUE(dbIndexUntrackAt(db, o, tracked));
+    long long later = mstime() + HFE_IDX_TTL + 100000;
+    dbIndexTrackAt(db, o, later);
+    size_t size_before = vsetSize(&db->volatile_items_by_expiry);
+    expectCheckFails("h1");
+    EXPECT_EQ(hashTypeGetTrackedExpiry(o), later);
+    EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), size_before);
+}
+
+/* Scenario 10: memory of index entries at 24h, 30d and 1y spreads. Prints the
+ * numbers for the PR (N2). Asserts only that the usage is positive. */
+TEST_F(HfeIndexTest, MemorySweepOfIndexEntries) {
+    static const long long spans[3] = {24LL * 3600 * 1000, 30LL * 24 * 3600 * 1000, 365LL * 24 * 3600 * 1000};
+    static const char *names[3] = {"24h", "30d", "1y"};
+    for (int s = 0; s < 3; s++) {
+        long long now = mstime();
+        robj **hs = (robj **)zcalloc(sizeof(robj *) * HFE_IDX_SWEEP_N);
+        long long *exps = (long long *)zcalloc(sizeof(long long) * HFE_IDX_SWEEP_N);
+        for (int i = 0; i < HFE_IDX_SWEEP_N; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "sw%d-%d", s, i);
+            exps[i] = now + (spans[s] / HFE_IDX_SWEEP_N) * (i + 1);
+            robj *o = createHashObject();
+            bool expired = false;
+            hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), exps[i], HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
+            o = objectSetKeyNameAndExpire(o, name, EXPIRY_NONE);
+            hs[i] = o;
+            dbIndexTrackAt(db, o, exps[i]);
+        }
+        size_t mem = vsetMemUsage(&db->volatile_items_by_expiry);
+        EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), (size_t)HFE_IDX_SWEEP_N);
+        EXPECT_GT(mem, (size_t)0);
+        printf("HFE index memory: span=%s entries=%d vset_bytes=%zu bytes_per_entry=%.2f\n", names[s], HFE_IDX_SWEEP_N,
+               mem, (double)mem / HFE_IDX_SWEEP_N);
+        for (int i = 0; i < HFE_IDX_SWEEP_N; i++) {
+            EXPECT_TRUE(dbIndexUntrackAt(db, hs[i], exps[i]));
+            decrRefCount(hs[i]);
+        }
+        EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), 0u);
+        zfree(hs);
+        zfree(exps);
+    }
+}

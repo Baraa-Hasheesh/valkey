@@ -980,6 +980,8 @@ typedef struct serverDb {
     kvstore *keys;                        /* The keyspace for this DB */
     kvstore *expires;                     /* Timeout of keys with a timeout set */
     kvstore *keys_with_volatile_items;    /* Keys with volatile items */
+    vset volatile_items_by_expiry;        /* Hashes with volatile fields, ordered by their tracked expiry
+                                           * (entries are tagged robj pointers, see dbIndexTag) */
     dict *blocking_keys;                  /* Keys with clients waiting for data (BLPOP)*/
     dict *blocking_keys_unblock_on_nokey; /* Keys with clients waiting for
                                            * data, and should be unblocked if key is deleted (XREADEDGROUP).
@@ -3879,6 +3881,7 @@ bool hashTypeHasVolatileFields(robj *o);
 /* Delay before a hash with expired fields left over by a bounded pass is requeued. */
 #define ACTIVE_EXPIRE_REQUEUE_MS 1000
 long long hashTypeGetTrackedExpiry(robj *o);
+long long hashTypeGetEarliestExpiry(robj *o);
 void hashTypeSetTrackedExpiry(robj *o, long long expiry);
 int hashTypeUpdateAsStringRef(robj *o, sds field, const char *buf, size_t len);
 bool hashTypeHasStringRef(robj *o, sds field);
@@ -4107,6 +4110,16 @@ void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 void freePendingReplDataBufAsync(list *pending_repl_data_blocks);
 void dbUntrackKeyWithVolatileItems(serverDb *db, robj *o);
 void dbTrackKeyWithVolatileItems(serverDb *db, robj *o);
+/* Index entries are robj pointers with the low bit set: a vset entry must be odd,
+ * and robj pointers are even. Every vset callback untags first. */
+#define dbIndexTag(o) ((void *)((uintptr_t)(o) | 1))
+#define dbIndexUntag(e) ((robj *)((uintptr_t)(e) & ~(uintptr_t)1))
+void dbIndexTrack(serverDb *db, robj *o);
+void dbIndexTrackAt(serverDb *db, robj *o, long long expiry);
+void dbIndexUntrack(serverDb *db, robj *o);
+bool dbIndexUntrackAt(serverDb *db, robj *o, long long tracked);
+sds hfeIndexCheckDb(serverDb *db);
+sds hfeIndexCheck(void);
 void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o);
 
 /* API to get key arguments from commands */
