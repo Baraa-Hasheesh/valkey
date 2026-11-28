@@ -1968,6 +1968,9 @@ int dbSwapDatabases(int id1, int id2) {
     db2->volatile_items_by_expiry = aux.volatile_items_by_expiry;
     copyDbExpiry(db2, &aux);
 
+    /* A running active-expire FIELDS pass holds some hashes out of the index; they moved with the swap. */
+    activeExpireFieldsOnSwapDb(db1, db2);
+
     /* Now we need to handle clients blocked on lists: as an effect
      * of swapping the two DBs, a client that was waiting for list
      * X in a given DB, may now actually be unblocked if X happens

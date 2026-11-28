@@ -2014,13 +2014,15 @@ static inline vsetBucket *vsetBucketUpdateEntry_VECTOR(vsetBucket *bucket, vsetG
 static inline vsetBucket *vsetBucketUpdateEntry_HASHTABLE(vsetBucket *bucket, vsetGetExpiryFunc getExpiry, void *old_entry, void *new_entry, long long old_expiry, long long new_expiry) {
     UNUSED(getExpiry);
     UNUSED(old_expiry);
-    UNUSED(new_expiry);
 
-    /* In this case no need to change anything. */
+    hashtable *ht = vsetBucketHashtable(bucket);
+    /* The bucket minimum must stay <= the expiry of every entry. */
+    vsetHashtableLowerMin(ht, new_expiry);
+
+    /* In this case no need to change anything else. */
     if (old_entry == new_entry)
         return bucket;
 
-    hashtable *ht = vsetBucketHashtable(bucket);
     hashtableDelete(ht, old_entry);
     assert(hashtableAdd(ht, new_entry));
     return bucket;

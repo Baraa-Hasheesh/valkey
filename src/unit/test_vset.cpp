@@ -1687,3 +1687,72 @@ TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontLargeChildGatedBySlack) {
     vsetRelease(&set);
     straddle_free(entries, idx);
 }
+
+/* An HT-encoded bucket keeps a minimum expiry that bounds every entry in it.
+ * When an entry moves earlier within the same window through
+ * vsetUpdateEntry(), the bound must drop with it, or vsetEarliestPossibleExpiry()
+ * reports a time later than an entry that is actually due. The 200 entries at
+ * 1605 fill one bucket past the VECTOR -> HT threshold. Entry 0 then moves to
+ * 1601, which is still in the window that starts at 1600. */
+TEST_F(VsetTest, TestVsetHtBucketMinLowersOnEarlierUpdate) {
+    vset set;
+    vsetInit(&set);
+
+    const size_t total_entries = 200;
+    mock_entry *entries[200];
+    for (size_t i = 0; i < total_entries; i++) {
+        char key_buf[32];
+        snprintf(key_buf, sizeof(key_buf), "ht_min_%zu", i);
+        entries[i] = mockCreateEntry(key_buf, 1605LL);
+        ASSERT_TRUE(vsetAddEntry(&set, mockGetExpiry, entries[i]));
+    }
+    ASSERT_EQ(vsetEarliestPossibleExpiry(&set, mockGetExpiry), 1605LL);
+
+    mock_entry *old_entry = entries[0];
+    entries[0] = mockEntryUpdate(old_entry, 1601LL);
+    ASSERT_TRUE(vsetUpdateEntry(&set, mockGetExpiry, old_entry, entries[0], 1605LL, 1601LL));
+
+    /* The bound must cover the moved entry at 1601. */
+    EXPECT_LE(vsetEarliestPossibleExpiry(&set, mockGetExpiry), 1601LL);
+
+    for (size_t i = 0; i < total_entries; i++) {
+        ASSERT_TRUE(vsetRemoveEntry(&set, mockGetExpiry, entries[i]));
+    }
+    ASSERT_TRUE(vsetIsEmpty(&set));
+    for (size_t i = 0; i < total_entries; i++) {
+        mockFreeEntry(entries[i]);
+    }
+}
+
+/* Same as above, but the entry is updated in place: old_entry == new_entry, and only its expiry moves
+ * earlier. This is the dbIndexSet() path, which must still lower the bucket minimum. */
+TEST_F(VsetTest, TestVsetHtBucketMinLowersOnInPlaceUpdate) {
+    vset set;
+    vsetInit(&set);
+
+    const size_t total_entries = 200;
+    mock_entry *entries[200];
+    for (size_t i = 0; i < total_entries; i++) {
+        char key_buf[32];
+        snprintf(key_buf, sizeof(key_buf), "ht_inplace_%zu", i);
+        entries[i] = mockCreateEntry(key_buf, 1605LL);
+        ASSERT_TRUE(vsetAddEntry(&set, mockGetExpiry, entries[i]));
+    }
+    ASSERT_EQ(vsetEarliestPossibleExpiry(&set, mockGetExpiry), 1605LL);
+
+    /* The entry has an expiry already, so entrySetExpiry() keeps the pointer. */
+    mock_entry *moved = entrySetExpiry(entries[0], 1601LL);
+    ASSERT_EQ(moved, entries[0]);
+    ASSERT_TRUE(vsetUpdateEntry(&set, mockGetExpiry, moved, moved, 1605LL, 1601LL));
+
+    /* The bound must cover the moved entry at 1601. */
+    EXPECT_LE(vsetEarliestPossibleExpiry(&set, mockGetExpiry), 1601LL);
+
+    for (size_t i = 0; i < total_entries; i++) {
+        ASSERT_TRUE(vsetRemoveEntry(&set, mockGetExpiry, entries[i]));
+    }
+    ASSERT_TRUE(vsetIsEmpty(&set));
+    for (size_t i = 0; i < total_entries; i++) {
+        mockFreeEntry(entries[i]);
+    }
+}

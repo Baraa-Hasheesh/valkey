@@ -3890,6 +3890,7 @@ bool hashTypeHasVolatileFields(robj *o);
 /* Delay before a hash with expired fields left over by a bounded pass is requeued. */
 #define ACTIVE_EXPIRE_REQUEUE_MS 1000
 bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, long *visited, long *reclaimed);
+void activeExpireFieldsOnSwapDb(serverDb *db1, serverDb *db2);
 long long hashTypeGetTrackedExpiry(robj *o);
 long long hashTypeGetEarliestExpiry(robj *o);
 long long hashTypeGetExactEarliestExpiry(robj *o);
