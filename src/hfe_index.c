@@ -50,6 +50,7 @@ size_t hfeIndexPopDue(hfeIndex *idx, hfeIndexPopFunc fn, mstime_t now, size_t ma
 }
 
 long long hfeIndexEarliestPossible(hfeIndex *idx) {
+    serverAssert(!vsetIsEmpty(idx));
     return vsetEarliestPossibleExpiry(idx, hfeIndexGetExpiry);
 }
 

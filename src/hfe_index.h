@@ -49,7 +49,7 @@ bool hfeIndexUpdate(hfeIndex *idx, robj *oldo, robj *newo, long long old_expiry,
 size_t hfeIndexPopDue(hfeIndex *idx, hfeIndexPopFunc fn, mstime_t now, size_t max_count, void *ctx);
 
 /* The earliest expiry the index may hold, as a bound and not a cache: it is not later than any cache in the index.
- * Meaningful only for a non-empty index. */
+ * The index must not be empty: the function asserts it. */
 long long hfeIndexEarliestPossible(hfeIndex *idx);
 
 /* The entry count and the memory of the index, in one call. Either output may be NULL. */

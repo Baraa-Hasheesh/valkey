@@ -420,6 +420,26 @@ static sds hfeIndexFail(const char *reason, robj *o) {
     return sdscat(msg, reason);
 }
 
+typedef struct {
+    rax *live;
+    rax *seen;
+    sds err;
+} hfeIndexCheckCtx;
+
+/* Visits one index entry. Returns false to stop the walk at the first error. */
+static bool hfeIndexCheckVisit(robj *o, void *ctx) {
+    hfeIndexCheckCtx *cctx = ctx;
+    void *found;
+    if (!raxFind(cctx->live, (unsigned char *)&o, sizeof(o), &found)) {
+        cctx->err = sdscatprintf(sdsnew("HFE-INDEX-CHECK: "), "index entry %p is not in keys_with_volatile_items", (void *)o);
+    } else if (!hashTypeHasVolatileFields(o)) {
+        cctx->err = hfeIndexFail("index entry is a hash without volatile fields", o);
+    } else if (!raxTryInsert(cctx->seen, (unsigned char *)&o, sizeof(o), o, NULL)) {
+        cctx->err = hfeIndexFail("hash appears more than once in the index", o);
+    }
+    return cctx->err == NULL;
+}
+
 sds hfeIndexCheckDb(serverDb *db) {
     sds err = NULL;
     rax *live = raxNew(); /* hashes in the kvstore, by pointer */
@@ -443,21 +463,9 @@ sds hfeIndexCheckDb(serverDb *db) {
     kvstoreIteratorRelease(kvs_it);
 
     if (!err) {
-        vsetIterator it;
-        vsetInitIterator(&db->volatile_items_by_expiry, &it);
-        void *entry;
-        while (!err && vsetNext(&it, &entry)) {
-            robj *o = dbIndexUntag(entry);
-            void *found;
-            if (!raxFind(live, (unsigned char *)&o, sizeof(o), &found)) {
-                err = sdscatprintf(sdsnew("HFE-INDEX-CHECK: "), "index entry %p is not in keys_with_volatile_items", (void *)o);
-            } else if (!hashTypeHasVolatileFields(o)) {
-                err = hfeIndexFail("index entry is a hash without volatile fields", o);
-            } else if (!raxTryInsert(seen, (unsigned char *)&o, sizeof(o), o, NULL)) {
-                err = hfeIndexFail("hash appears more than once in the index", o);
-            }
-        }
-        vsetResetIterator(&it);
+        hfeIndexCheckCtx cctx = {live, seen, NULL};
+        hfeIndexIterate(&db->volatile_items_by_expiry, hfeIndexCheckVisit, &cctx);
+        err = cctx.err;
     }
 
     if (!err) {
@@ -473,7 +481,9 @@ sds hfeIndexCheckDb(serverDb *db) {
         raxStop(&ri);
     }
 
-    if (!err && vsetSize(&db->volatile_items_by_expiry) != raxSize(seen))
+    size_t index_size = 0;
+    hfeIndexStats(&db->volatile_items_by_expiry, &index_size, NULL);
+    if (!err && index_size != raxSize(seen))
         err = sdsnew("HFE-INDEX-CHECK: index size does not match its entries");
     raxFree(live);
     raxFree(seen);

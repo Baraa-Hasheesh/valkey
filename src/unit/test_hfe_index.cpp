@@ -688,6 +688,24 @@ TEST_F(HfeIndexTest, CheckReportsCacheLaterThanBound) {
     EXPECT_EQ(vsetSize(&db->volatile_items_by_expiry), size_before);
 }
 
+/* Scenario 4 (check text): a tracked size that does not match the entries is reported with the base text, exactly.
+ * The size is skewed by hand, so this passes on base too. It guards a fix that counts the entries instead of reading
+ * the tracked size, or one that changes the message. The skew is undone before any assertion, so a failure cannot
+ * leave the index inconsistent at TearDown. vsetSize's own assert is off for the skewed size. */
+TEST_F(HfeIndexTest, CheckReportsSizeMismatchWithBaseText) {
+    server.enable_debug_assert = 0;
+    robj *o = newHash("h1", false);
+    dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
+    expectCheckOk();
+    db->volatile_items_by_expiry.size++;
+    sds err = hfeIndexCheckDb(db);
+    db->volatile_items_by_expiry.size--;
+    ASSERT_TRUE(err != NULL);
+    EXPECT_STREQ(err, "HFE-INDEX-CHECK: index size does not match its entries");
+    sdsfree(err);
+    expectCheckOk();
+}
+
 /* Scenario 10: memory of index entries at 24h, 30d and 1y spreads. Prints the
  * numbers for the PR (N2). Asserts only that the usage is positive. */
 TEST_F(HfeIndexTest, MemorySweepOfIndexEntries) {
@@ -1376,4 +1394,17 @@ TEST_F(HfeIndexTest, FieldsLoopCountsRequeueAtVisit) {
     /* Restore the state the import left: clear the flag and the test clock. */
     kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 0);
     server.mstime = saved;
+}
+
+/* Scenario 1 (fields pass, empty index): an empty index has no due front, so the pass returns false at once, visits
+ * nothing and reclaims nothing. The empty check runs before hfeIndexEarliestPossible, which asserts a non-empty index,
+ * so this also fails if that check is dropped once the assert is added. */
+TEST_F(HfeIndexTest, FieldsPassOnEmptyIndexVisitsNothing) {
+    monotonicInit();
+    long visited = 0, reclaimed = 0;
+    bool timelimit = activeExpireFieldsDb(db, getMonotonicUs(), 1000000000LL, &visited, &reclaimed);
+    EXPECT_FALSE(timelimit);
+    EXPECT_EQ(visited, 0);
+    EXPECT_EQ(reclaimed, 0);
+    expectCheckOk();
 }

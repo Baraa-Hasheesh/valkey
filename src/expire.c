@@ -153,7 +153,7 @@ void expireScanCallback(void *privdata, void *entry, int didx) {
     data->sampled++;
 }
 
-/* Hashes popped from the index in one vsetRemoveExpired() call. Popping a batch avoids restarting the walk of a
+/* Hashes popped from the index in one hfeIndexPopDue() call. Popping a batch avoids restarting the walk of a
  * HASHTABLE bucket for every hash, which is quadratic when many hashes share a 16 ms window. */
 #define ACTIVE_EXPIRE_FIELDS_BATCH 1024
 /* The first batch of a pass; it doubles after each batch up to ACTIVE_EXPIRE_FIELDS_BATCH. */
@@ -172,21 +172,20 @@ typedef struct fieldExpirePass {
 /* The running FIELDS pass, so that SWAPDB can re-index the hashes the pass holds out of the index. */
 static fieldExpirePass *active_field_pass = NULL;
 
-/* vsetRemoveExpired() callback of the FIELDS job: only records the popped hash. It must not touch the index. */
-static int fieldExpirePopCallback(void *entry, void *ctx) {
+/* hfeIndexPopDue() callback of the FIELDS job: only records the popped hash. It must not touch the index. */
+static int fieldExpirePopCallback(robj *o, void *ctx) {
     fieldExpirePass *pass = ctx;
-    pass->popped[pass->batch_count++] = dbIndexUntag(entry);
+    pass->popped[pass->batch_count++] = o;
     return 1;
-}
-
-static long long fieldExpireIndexGetExpiry(const void *entry) {
-    return hashTypeGetTrackedExpiry(dbIndexUntag(entry));
 }
 
 /* True when the front of the DB's index is due. An empty index has no front. */
 static bool fieldExpireIndexFrontIsDue(serverDb *db, mstime_t now) {
-    if (!db || !vsetIsValid(&db->volatile_items_by_expiry) || vsetIsEmpty(&db->volatile_items_by_expiry)) return false;
-    return vsetEarliestPossibleExpiry(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry) <= now;
+    size_t entries = 0;
+    if (!db) return false;
+    hfeIndexStats(&db->volatile_items_by_expiry, &entries, NULL);
+    if (entries == 0) return false;
+    return hfeIndexEarliestPossible(&db->volatile_items_by_expiry) <= now;
 }
 
 /* Re-inserts a hash the pass held out of the index, if it still exists in 'db', has volatile fields, and nobody
@@ -278,8 +277,7 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
         }
 
         pass->batch_count = 0;
-        if (vsetRemoveExpired(&db->volatile_items_by_expiry, fieldExpireIndexGetExpiry, fieldExpirePopCallback, now,
-                              batch_max, pass) == 0 ||
+        if (hfeIndexPopDue(&db->volatile_items_by_expiry, fieldExpirePopCallback, now, batch_max, pass) == 0 ||
             pass->batch_count == 0) {
             break; /* The front estimate was due, but no hash is. */
         }
