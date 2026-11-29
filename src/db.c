@@ -183,33 +183,28 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
 
 static long long dbIndexGetExpiry(const void *entry);
 
-/* True when 'cache' is an allowed tracked expiry for the hash: not later than its earliest-expiry estimate, or not
+/* True when 'cache' is an allowed tracked expiry for the hash: not later than the exact earliest field expiry, or not
  * later than the re-queue delay from now. The second clause accepts a hash re-queued by the FIELDS active expire job,
- * whose cache is later than its estimate. */
+ * whose cache is later than its minimum. */
 bool hfeIndexCacheAllowed(robj *o, long long cache) {
-    return cache <= hashTypeGetEarliestExpiry(o) || cache <= server.mstime + ACTIVE_EXPIRE_REQUEUE_MS;
+    return cache <= hashTypeGetExactEarliestExpiry(o) || cache <= server.mstime + ACTIVE_EXPIRE_REQUEUE_MS;
 }
 
 /* For hash keys, updates the tracking after a write to a hash that had or has volatile fields.
  * 'had_volatile' and 'tracked_before' are read by the caller before the write, since a listpack loses its cache
- * together with its header when the last volatile field goes. A transition adds or removes the hash. A hash that
- * had and still has volatile fields is compared with its earliest-expiry estimate and moved earlier when needed,
- * for example after a TTL set earlier or an insert split. A removal only raises the bound, so a hash moves
- * earlier on a write or requeue path, not on a removal.
+ * together with its header when the last volatile field goes. A transition adds or removes the hash.
  *
- * 'hint' tells what the command wrote, so a listpack needs no scan to find the earliest expiry (it is a full
- * iteration): an expiry (>= 0) is the smallest one written to a field of this hash, VOLATILE_HINT_NONE means no
- * expiry was written, VOLATILE_HINT_UNKNOWN means the caller cannot tell.
- *  A. indexed listpack, expiry hint: move to the hint when it is earlier than the cache. Removing or raising an
- *     expiry keeps the cache, which stays a lower bound.
- *  A2. indexed, NONE hint (either encoding): nothing. A write that sets no expiry only adds a field without one or
- *     removes an expiry, which never lowers the earliest-expiry estimate, and a listpack to hashtable conversion
- *     carries the exact minimum, which the first vset bucket reproduces.
- *  B. not indexed but had volatile fields (popped or held hash): scan.
- *  C. transition on a listpack with an expiry hint: every volatile field was written by this command, so the hint
- *     is the exact minimum. Add at the hint.
- *  D. anything else (hashtable with an expiry hint, UNKNOWN, a transition with NONE): scan. For a hashtable the estimate may be below
- *     the real minimum, so a written hint could disagree with what DEBUG HFE-INDEX-CHECK compares it with. */
+ * 'hint' is what the command wrote: an expiry (>= 0) is the smallest one it wrote to a field of this hash, and
+ * VOLATILE_HINT_NONE means it wrote no expiry. The rule is the same for both encodings, and the cache is a lower
+ * bound of the exact earliest field expiry (hashTypeGetExactEarliestExpiry), not an estimate. A listpack-to-hashtable
+ * conversion carries the listpack's cache, which is a lower bound and not the exact minimum.
+ *  1. Indexed, expiry hint: if the hint is earlier than the cache, set the cache to the hint and move the entry.
+ *     The new exact minimum is at most the hint, and removals only raise it. Otherwise nothing.
+ *  2. Indexed, NONE hint: nothing. Writing no expiry only adds a field without one or removes an expiry, which never
+ *     lowers the minimum.
+ *  3. Not indexed: if this command made the first volatile field (had_volatile is false) and the hint is an expiry,
+ *     add at the hint, which is then the exact minimum. Otherwise scan with dbIndexTrack, because the hint is not the
+ *     minimum of a hash that already had volatile fields. */
 void dbUpdateObjectWithVolatileItemsTracking(serverDb *db,
                                              robj *o,
                                              bool had_volatile,
@@ -218,21 +213,16 @@ void dbUpdateObjectWithVolatileItemsTracking(serverDb *db,
     if (objectGetType(o) != OBJ_HASH) return;
     bool has_volatile = hashTypeHasVolatileFields(o);
     if (has_volatile) {
-        bool listpack = objectGetEncoding(o) != OBJ_ENCODING_HASHTABLE;
         bool has_expiry_hint = hint >= 0;
         long long cache = hashTypeGetTrackedExpiry(o);
         if (cache != VOLATILE_TRACKED_NOT_INDEXED) {
-            if (listpack && has_expiry_hint) {
-                if (hint < cache) {
-                    hashTypeSetTrackedExpiry(o, hint);
-                    bool updated = vsetUpdateEntry(&db->volatile_items_by_expiry, dbIndexGetExpiry, dbIndexTag(o),
-                                                   dbIndexTag(o), cache, hint);
-                    serverAssert(updated);
-                }
-            } else if (hint != VOLATILE_HINT_NONE) {
-                dbIndexTrack(db, o);
+            if (has_expiry_hint && hint < cache) {
+                hashTypeSetTrackedExpiry(o, hint);
+                bool updated = vsetUpdateEntry(&db->volatile_items_by_expiry, dbIndexGetExpiry, dbIndexTag(o),
+                                               dbIndexTag(o), cache, hint);
+                serverAssert(updated);
             }
-        } else if (!had_volatile && listpack && has_expiry_hint) {
+        } else if (!had_volatile && has_expiry_hint) {
             dbIndexTrackAt(db, o, hint);
         } else {
             dbIndexTrack(db, o);
