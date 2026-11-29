@@ -111,6 +111,27 @@ long long hashTypeGetTrackedExpiry(robj *o) {
     return (m && vsetIsValid(&m->set)) ? m->tracked : VOLATILE_TRACKED_NOT_INDEXED;
 }
 
+/* The volatile state of a hash before a write: read by hashWriteBegin(), used by hashWriteEnd(). */
+typedef struct {
+    bool had_volatile; /* hashTypeHasVolatileFields() before the write */
+    long long cache;   /* hashTypeGetTrackedExpiry() before the write, or VOLATILE_TRACKED_NOT_INDEXED */
+} hashWriteState;
+
+/* Reads the volatile state of 'o' before a write. It must run before the write, since a listpack loses its cache
+ * together with its header when the last volatile field goes. */
+static hashWriteState hashWriteBegin(robj *o) {
+    hashWriteState s;
+    s.had_volatile = hashTypeHasVolatileFields(o);
+    s.cache = s.had_volatile ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+    return s;
+}
+
+/* Updates the index after a write that started with hashWriteBegin(). 'hint' is as for
+ * dbUpdateObjectWithVolatileItemsTracking(). */
+static void hashWriteEnd(serverDb *db, robj *o, hashWriteState s, long long hint) {
+    dbUpdateObjectWithVolatileItemsTracking(db, o, s.had_volatile, s.cache, hint);
+}
+
 /* The hash must have a cache: a hashtable vset or a listpack volatile header.
  * Never resizes or moves the listpack. */
 void hashTypeSetTrackedExpiry(robj *o, long long expiry) {
@@ -1393,14 +1414,10 @@ void hincrbyCommand(client *c) {
     }
     value += incr;
     new = sdsfromlonglong(value);
-    bool has_volatile_fields = hashTypeHasVolatileFields(o);
-    long long tracked_before = has_volatile_fields ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(o);
     bool expired_overwritten = false;
     hashTypeSet(o, objectGetVal(c->argv[2]), new, expiry, HASH_SET_TAKE_VALUE, &expired_overwritten);
-    if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
-        dbUpdateObjectWithVolatileItemsTracking(c->db, o, has_volatile_fields, tracked_before,
-                                                VOLATILE_HINT_NONE);
-    }
+    hashWriteEnd(c->db, o, vstate, VOLATILE_HINT_NONE);
     signalModifiedKey(c, c->db, c->argv[1]);
     /* In case we overitten an expired field, we need to act as if it was just expired */
     if (expired_overwritten) {
@@ -1414,7 +1431,7 @@ void hincrbyCommand(client *c) {
     /* Always replicate HINCRBY as an HSET or HSETEX command with the final value
      * when hash has volatile item, since we do not know what will the field state be when the command reach the replica.
      * HSET is used to override the resulting value and HSETEX is used in order to maintain the expiration time on the target. */
-    if (has_volatile_fields) {
+    if (vstate.had_volatile) {
         char buf[MAX_LONG_DOUBLE_CHARS];
         int len = ld2string(buf, sizeof(buf), value, LD_STR_HUMAN);
         robj *newobj = createRawStringObject(buf, len);
@@ -1479,14 +1496,10 @@ void hincrbyfloatCommand(client *c) {
     char buf[MAX_LONG_DOUBLE_CHARS];
     int len = ld2string(buf, sizeof(buf), value, LD_STR_HUMAN);
     new = sdsnewlen(buf, len);
-    bool has_volatile_fields = hashTypeHasVolatileFields(o);
-    long long tracked_before = has_volatile_fields ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(o);
     bool expired_overwritten = false;
     hashTypeSet(o, objectGetVal(c->argv[2]), new, expiry, HASH_SET_TAKE_VALUE, &expired_overwritten);
-    if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
-        dbUpdateObjectWithVolatileItemsTracking(c->db, o, has_volatile_fields, tracked_before,
-                                                VOLATILE_HINT_NONE);
-    }
+    hashWriteEnd(c->db, o, vstate, VOLATILE_HINT_NONE);
     signalModifiedKey(c, c->db, c->argv[1]);
     /* In case we overitten an expired field, we need to act as if it was just expired */
     if (expired_overwritten) {
@@ -1642,8 +1655,7 @@ void hdelCommand(client *c) {
 
     if ((o = lookupKeyWriteOrReply(c, c->argv[1], shared.czero)) == NULL || checkType(c, o, OBJ_HASH)) return;
 
-    bool hash_volatile_items = hashTypeHasVolatileFields(o);
-    long long tracked_before = hash_volatile_items ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(o);
     if (o->encoding == OBJ_ENCODING_HASHTABLE) hashtablePauseAutoShrink(objectGetVal(o));
     for (j = 2; j < c->argc; j++) {
         if (hashTypeDelete(o, objectGetVal(c->argv[j]))) {
@@ -1654,23 +1666,22 @@ void hdelCommand(client *c) {
             }
             deleted++;
             if (hashTypeLength(o) == 0) {
-                if (hash_volatile_items) {
-                    bool removed = dbIndexRemove(c->db, o, tracked_before);
+                if (vstate.had_volatile) {
+                    bool removed = dbIndexRemove(c->db, o, vstate.cache);
                     serverAssert(removed);
                 }
                 dbDelete(c->db, c->argv[1]); /* The index entry was untracked above; dbDelete sees the sentinel. */
                 keyremoved = true;
                 break;
             }
-        } else if (hash_volatile_items && !skipped) {
+        } else if (vstate.had_volatile && !skipped) {
             skipped = j;
         }
     }
     if (!keyremoved && o->encoding == OBJ_ENCODING_HASHTABLE) hashtableResumeAutoShrink(objectGetVal(o));
     if (deleted) {
-        if (!keyremoved && (hash_volatile_items || hashTypeHasVolatileFields(o))) {
-            dbUpdateObjectWithVolatileItemsTracking(c->db, o, hash_volatile_items, tracked_before,
-                                                    VOLATILE_HINT_NONE);
+        if (!keyremoved) {
+            hashWriteEnd(c->db, o, vstate, VOLATILE_HINT_NONE);
         }
         if (skipped) {
             if (!new_argv) new_argv = createChangedFieldsArgv(c, c->argc, 2, 2, skipped, &new_argc);
@@ -1712,8 +1723,7 @@ void hgetdelCommand(client *c) {
     robj *o = lookupKeyWrite(c->db, c->argv[1]);
     if (checkType(c, o, OBJ_HASH)) return;
 
-    bool hash_volatile_items = hashTypeHasVolatileFields(o);
-    long long tracked_before = hash_volatile_items ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(o);
     robj **new_argv = NULL;
     int new_argc = 0, skipped = 0;
     if (o && o->encoding == OBJ_ENCODING_HASHTABLE) hashtablePauseAutoShrink(objectGetVal(o));
@@ -1735,24 +1745,23 @@ void hgetdelCommand(client *c) {
             }
             deleted++;
             if (hashTypeLength(o) == 0) {
-                if (hash_volatile_items) {
-                    bool removed = dbIndexRemove(c->db, o, tracked_before);
+                if (vstate.had_volatile) {
+                    bool removed = dbIndexRemove(c->db, o, vstate.cache);
                     serverAssert(removed);
                 }
                 dbDelete(c->db, c->argv[1]);
                 keyremoved = true;
                 o = NULL;
             }
-        } else if (hash_volatile_items && !skipped) {
+        } else if (vstate.had_volatile && !skipped) {
             skipped = i;
         }
     }
     if (!keyremoved && o && o->encoding == OBJ_ENCODING_HASHTABLE) hashtableResumeAutoShrink(objectGetVal(o));
 
     if (deleted) {
-        if (!keyremoved && (hash_volatile_items || hashTypeHasVolatileFields(o))) {
-            dbUpdateObjectWithVolatileItemsTracking(c->db, o, hash_volatile_items, tracked_before,
-                                                    VOLATILE_HINT_NONE);
+        if (!keyremoved) {
+            hashWriteEnd(c->db, o, vstate, VOLATILE_HINT_NONE);
         }
         if (skipped) {
             if (!new_argv) new_argv = createChangedFieldsArgv(c, 2 + num_fields, 2, fields_index, skipped, &new_argc);
@@ -1812,13 +1821,10 @@ void hsetnxCommand(client *c) {
         addReply(c, shared.czero);
     } else {
         hashTypeTryConversion(o, c->argv, 2, 3);
-        bool has_volatile_fields = hashTypeHasVolatileFields(o), expired_overwritten = false;
-        long long tracked_before = has_volatile_fields ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+        hashWriteState vstate = hashWriteBegin(o);
+        bool expired_overwritten = false;
         hashTypeSet(o, objectGetVal(c->argv[2]), objectGetVal(c->argv[3]), EXPIRY_NONE, HASH_SET_COPY, &expired_overwritten);
-        if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
-            dbUpdateObjectWithVolatileItemsTracking(c->db, o, has_volatile_fields, tracked_before,
-                                                    VOLATILE_HINT_NONE);
-        }
+        hashWriteEnd(c->db, o, vstate, VOLATILE_HINT_NONE);
         signalModifiedKey(c, c->db, c->argv[1]);
         /* In case we overitten an expired field, we need to act as if it was just expired */
         if (expired_overwritten) {
@@ -1829,7 +1835,7 @@ void hsetnxCommand(client *c) {
         server.dirty++;
         /* we always have to propagate the effect of the command when we have volatile items,
          * since on the replica side it might find that the fields was expired */
-        if (has_volatile_fields) {
+        if (vstate.had_volatile) {
             rewriteClientCommandArgument(c, 0, shared.hset);
         }
         addReply(c, shared.cone);
@@ -1847,8 +1853,7 @@ void hsetCommand(client *c) {
 
     if ((o = hashTypeLookupWriteOrCreate(c, c->argv[1])) == NULL) return;
     hashTypeTryConversion(o, c->argv, 2, c->argc - 1);
-    bool has_volatile_fields = hashTypeHasVolatileFields(o);
-    long long tracked_before = has_volatile_fields ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(o);
     int expired_overwritten = 0;
     for (i = 2; i < c->argc; i += 2) {
         bool expired = false;
@@ -1857,10 +1862,7 @@ void hsetCommand(client *c) {
          * we just need to remember that we had such items to report the keyspace notification and update the stats */
         if (expired) expired_overwritten++;
     }
-    if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
-        dbUpdateObjectWithVolatileItemsTracking(c->db, o, has_volatile_fields, tracked_before,
-                                                VOLATILE_HINT_NONE);
-    }
+    hashWriteEnd(c->db, o, vstate, VOLATILE_HINT_NONE);
     signalModifiedKey(c, c->db, c->argv[1]);
     /* In case we overitten an expired field, we need to act as if it was just expired */
     if (expired_overwritten) {
@@ -2015,8 +2017,7 @@ void hsetexCommand(client *c) {
         dbAdd(c->db, c->argv[1], &o);
     }
 
-    bool has_volatile_fields = hashTypeHasVolatileFields(o);
-    long long tracked_before = has_volatile_fields ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(o);
 
     /* Prepare a new argv when rewriting the command. If set_expired is true,
      * all expired fields will be deleted. Otherwise, if rewriting is needed due to NX/XX/FNX/FXX flags,
@@ -2097,10 +2098,7 @@ void hsetexCommand(client *c) {
     }
 
     if (changes) {
-        if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
-            dbUpdateObjectWithVolatileItemsTracking(c->db, o, has_volatile_fields, tracked_before,
-                                                    (!set_expired && when != EXPIRY_NONE) ? when : VOLATILE_HINT_NONE);
-        }
+        hashWriteEnd(c->db, o, vstate, (!set_expired && when != EXPIRY_NONE) ? when : VOLATILE_HINT_NONE);
 
         /* In case we overwritten fields which were expired we need to act as if we actively expired them */
         if (expired_overwritten > 0) {
@@ -2231,8 +2229,7 @@ void hgetexCommand(client *c) {
     if (checkType(c, o, OBJ_HASH)) return;
 
     /* Check if the hash object has volatile fields, used for active-expiry tracking */
-    bool has_volatile_fields = hashTypeHasVolatileFields(o);
-    long long tracked_before = has_volatile_fields ? hashTypeGetTrackedExpiry(o) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(o);
 
     /* Handle parsing and calculating the expiration time. */
     if (flags & ARGS_PERSIST) {
@@ -2323,10 +2320,7 @@ void hgetexCommand(client *c) {
         server.dirty += changes;
         signalModifiedKey(c, c->db, c->argv[1]);
 
-        if (has_volatile_fields || hashTypeHasVolatileFields(o)) {
-            dbUpdateObjectWithVolatileItemsTracking(c->db, o, has_volatile_fields, tracked_before,
-                                                    set_expiry ? when : VOLATILE_HINT_NONE);
-        }
+        hashWriteEnd(c->db, o, vstate, set_expiry ? when : VOLATILE_HINT_NONE);
 
         /* Delete the object in case it was left empty */
         if (hashTypeLength(o) == 0) {
@@ -2587,8 +2581,7 @@ void hexpireGenericCommand(client *c, mstime_t basetime, int unit) {
         return;
     }
 
-    bool has_volatile_fields = hashTypeHasVolatileFields(obj);
-    long long tracked_before = has_volatile_fields ? hashTypeGetTrackedExpiry(obj) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(obj);
 
     initDeferredReplyBuffer(c);
 
@@ -2619,17 +2612,14 @@ void hexpireGenericCommand(client *c, mstime_t basetime, int unit) {
             /* we treat this case exactly as active expiration. */
             server.stat_expiredfields++;
             expired++;
-        } else if (has_volatile_fields && result == EXPIRATION_MODIFICATION_NOT_EXIST && !skipped) {
+        } else if (vstate.had_volatile && result == EXPIRATION_MODIFICATION_NOT_EXIST && !skipped) {
             skipped = fields_index + i;
         }
         addReplyLongLong(c, result);
     }
 
     if (expired || updated) {
-        if (has_volatile_fields || hashTypeHasVolatileFields(obj)) {
-            dbUpdateObjectWithVolatileItemsTracking(c->db, obj, has_volatile_fields, tracked_before,
-                                                    updated ? when : VOLATILE_HINT_NONE);
-        }
+        hashWriteEnd(c->db, obj, vstate, updated ? when : VOLATILE_HINT_NONE);
         if (expired) {
             replaceClientCommandVector(c, new_argc, new_argv);
             /* We would like to reduce the number of hexpired events in case there are potential many expired fields. */
@@ -2730,8 +2720,7 @@ void hpersistCommand(client *c) {
     /* From this point we would return array reply */
     addReplyArrayLen(c, num_fields);
 
-    bool has_volatile_fields = hashTypeHasVolatileFields(hash);
-    long long tracked_before = has_volatile_fields ? hashTypeGetTrackedExpiry(hash) : VOLATILE_TRACKED_NOT_INDEXED;
+    hashWriteState vstate = hashWriteBegin(hash);
     robj **new_argv = NULL;
     int new_argc = 0, skipped = 0;
     int first_field = fields_index;
@@ -2747,16 +2736,13 @@ void hpersistCommand(client *c) {
             }
             server.dirty++;
             changes++;
-        } else if (has_volatile_fields && result == EXPIRATION_MODIFICATION_NOT_EXIST && !skipped) {
+        } else if (vstate.had_volatile && result == EXPIRATION_MODIFICATION_NOT_EXIST && !skipped) {
             skipped = fields_index;
         }
         addReplyLongLong(c, result);
     }
     if (changes) {
-        if (has_volatile_fields || hashTypeHasVolatileFields(hash)) {
-            dbUpdateObjectWithVolatileItemsTracking(c->db, hash, has_volatile_fields, tracked_before,
-                                                    VOLATILE_HINT_NONE);
-        }
+        hashWriteEnd(c->db, hash, vstate, VOLATILE_HINT_NONE);
         if (skipped) {
             if (!new_argv) new_argv = createChangedFieldsArgv(c, c->argc, first_field, first_field, skipped, &new_argc);
             for (int i = 0; i < first_field - 1; i++) {
