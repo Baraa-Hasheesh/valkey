@@ -1721,7 +1721,7 @@ TEST_F(VsetTest, TestVsetHtBucketMinLowersOnEarlierUpdate) {
 }
 
 /* Same as above, but the entry is updated in place: old_entry == new_entry, and only its expiry moves
- * earlier. This is the dbIndexTrack() path, which must still lower the bucket minimum. */
+ * earlier. This is the dbIndexSet() path, which must still lower the bucket minimum. */
 TEST_F(VsetTest, TestVsetHtBucketMinLowersOnInPlaceUpdate) {
     vset set;
     vsetInit(&set);

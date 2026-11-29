@@ -195,7 +195,7 @@ static void fieldExpireReinsertName(serverDb *db, sds name) {
     robj *found = dbFind(db, name);
     if (found && objectGetType(found) == OBJ_HASH && hashTypeHasVolatileFields(found) &&
         hashTypeGetTrackedExpiry(found) == VOLATILE_TRACKED_NOT_INDEXED) {
-        dbIndexTrack(db, found);
+        dbIndexSet(db, found, hashTypeGetEarliestExpiry(found));
     }
 }
 
@@ -247,7 +247,7 @@ void activeExpireFieldsOnSwapDb(serverDb *db1, serverDb *db2) {
  * of the index until no other hash is due, so it neither spins the loop nor gets a second visit before the other
  * due hashes in this DB. Then the held hashes are re-inserted and the loop runs another round, as long as the
  * previous round reclaimed something and the time limit is not hit, so a lone big hash drains within the budget.
- * A write to a popped or held hash (for example from a post job) re-indexes it through dbIndexTrack, so it can be
+ * A write to a popped or held hash (for example from a post job) re-indexes it through dbIndexSet, so it can be
  * popped again in the same round; the time limit bounds that.
  * The time limit is checked after each visit, so a pass can overrun it by the pops, name copies and index writes of
  * one batch, plus re-inserting the unvisited names when it stops. The batch starts at
@@ -288,7 +288,7 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
         for (size_t i = 0; i < pass->batch_count; i++) {
             robj *o = pass->popped[i];
             pass->names[i] = sdsdup(objectGetKey(o));
-            dbIndexTrackAt(db, o, VOLATILE_TRACKED_NOT_INDEXED);
+            dbIndexMarkNotIndexed(db, o);
         }
 
         for (size_t i = 0; i < pass->batch_count; i++) {
@@ -306,7 +306,7 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
                      kvstoreIsImporting(db->keys_with_volatile_items, getKVStoreIndexForKey(name)))) {
                     /* The in-use and importing test runs here, once per name, before the reclaim. */
                     server.stat_hfe_fields_requeued++;
-                    dbIndexTrackAt(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
+                    dbIndexSet(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
                 } else if (o && objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields(o) &&
                            hashTypeGetTrackedExpiry(o) == VOLATILE_TRACKED_NOT_INDEXED) {
                     int didx = getKVStoreIndexForKey(name);
@@ -325,7 +325,7 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
                         /* Nothing to re-insert. */
                     } else if (expired && hashTypeGetEarliestExpiry(found) > now) {
                         /* Reclaimed, and no field is due any more: back in the index at its real expiry. */
-                        dbIndexTrack(db, found);
+                        dbIndexSet(db, found, hashTypeGetEarliestExpiry(found));
                     } else {
                         /* Still due after the 80-field cap, or nothing was due (the index estimate was early). Hold
                          * it out of the index until no other hash is due, so they get a turn first. */

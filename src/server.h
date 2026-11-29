@@ -117,6 +117,8 @@ static_assert(sizeof(off_t) >= 8, "off_t must be 64-bit; ensure _FILE_OFFSET_BIT
 typedef struct serverObject robj;    // A keyless string OR a key/value pair
 typedef struct serverObject dbEntry; // Explicitly a key/value pair
 
+#include "hfe_index.h"
+
 #include "valkeymodule.h" /* Modules API defines. */
 
 /* Following includes allow test functions to be called from main() */
@@ -4124,11 +4126,10 @@ void dbTrackKeyWithVolatileItems(serverDb *db, robj *o);
  * and robj pointers are even. Every vset callback untags first. */
 #define dbIndexTag(o) ((void *)((uintptr_t)(o) | 1))
 #define dbIndexUntag(e) ((robj *)((uintptr_t)(e) & ~(uintptr_t)1))
-void dbIndexTrack(serverDb *db, robj *o);
-void dbIndexTrackAt(serverDb *db, robj *o, long long expiry);
+void dbIndexSet(serverDb *db, robj *o, long long expiry);
+bool dbIndexRemove(serverDb *db, robj *o, long long tracked);
+void dbIndexMarkNotIndexed(serverDb *db, robj *o);
 void dbIndexReplaceReallocated(serverDb *db, robj *oldo, robj *newo, long long tracked);
-void dbIndexUntrack(serverDb *db, robj *o);
-bool dbIndexUntrackAt(serverDb *db, robj *o, long long tracked);
 sds hfeIndexCheckDb(serverDb *db);
 sds hfeIndexCheck(void);
 void dbUpdateObjectWithVolatileItemsTracking(serverDb *db,

@@ -1011,7 +1011,7 @@ class BgIterationTest : public ::testing::Test {
         serverDb *db = server.db[getDbFromItemNum(itemNum)];
         db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, 0,
                                                      KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
-        vsetInit(&db->volatile_items_by_expiry);
+        hfeIndexInit(&db->volatile_items_by_expiry);
 
         /* Replace the string key with a hash of the same name, before the iterator scans it. */
         simpleDelItem(itemNum);
@@ -1024,7 +1024,7 @@ class BgIterationTest : public ::testing::Test {
         o = objectSetKeyAndExpire(o, key, EXPIRY_NONE);
         sdsfree(key);
         kvstoreHashtableAdd(db->keys, 0, o);
-        dbIndexTrack(db, o);
+        dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
 
         bgIterator *it = bgIteratorCreateFullScanIter("iter", BGITERATOR_CONSISTENCY_NONE, NULL,
                                                       iteratorCleanupFn, PRIVDATA);
@@ -1069,7 +1069,7 @@ class BgIterationTest : public ::testing::Test {
         EXPECT_EQ(hashTypeLength(o), 1u);
 
         /* Release the index, as HfeIndexTest::TearDown does. The keyspace frees the hash. */
-        vsetClear(&db->volatile_items_by_expiry);
+        hfeIndexClear(&db->volatile_items_by_expiry);
         kvstoreHashtableDelete(db->keys_with_volatile_items, 0, objectGetKey(o));
         vsetRelease(&db->volatile_items_by_expiry);
         kvstoreRelease(db->keys_with_volatile_items);
