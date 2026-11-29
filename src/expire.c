@@ -283,20 +283,12 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
             pass->batch_count == 0) {
             break; /* The front estimate was due, but no hash is. */
         }
-        /* Take the names and mark the hashes as not indexed before any post job can run and free them. */
+        /* Take the names and mark the hashes as not indexed before any post job can run and free them. The in-use
+         * and importing test runs at the visit, so each popped hash gets one name copy and one cache write here. */
         for (size_t i = 0; i < pass->batch_count; i++) {
             robj *o = pass->popped[i];
             pass->names[i] = sdsdup(objectGetKey(o));
-            if (bgIteration_isEntryInuse(o) ||
-                kvstoreIsImporting(db->keys_with_volatile_items, getKVStoreIndexForKey(objectGetKey(o)))) {
-                /* Tests first, so a re-queued hash gets a single cache write. */
-                server.stat_hfe_fields_requeued++;
-                dbIndexTrackAt(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
-                sdsfree(pass->names[i]);
-                pass->names[i] = NULL;
-            } else {
-                dbIndexTrackAt(db, o, VOLATILE_TRACKED_NOT_INDEXED);
-            }
+            dbIndexTrackAt(db, o, VOLATILE_TRACKED_NOT_INDEXED);
         }
 
         for (size_t i = 0; i < pass->batch_count; i++) {
@@ -312,7 +304,7 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
                     hashTypeGetTrackedExpiry(o) == VOLATILE_TRACKED_NOT_INDEXED &&
                     (bgIteration_isEntryInuse(o) ||
                      kvstoreIsImporting(db->keys_with_volatile_items, getKVStoreIndexForKey(name)))) {
-                    /* A post job of an earlier hash in this batch put it in use, so repeat the pop-time check. */
+                    /* The in-use and importing test runs here, once per name, before the reclaim. */
                     server.stat_hfe_fields_requeued++;
                     dbIndexTrackAt(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
                 } else if (o && objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields(o) &&

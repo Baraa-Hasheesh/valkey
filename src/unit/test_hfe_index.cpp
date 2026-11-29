@@ -1128,3 +1128,54 @@ TEST_F(HfeIndexTest, FieldsLoopRequeuesImportingListpackHash) {
 TEST_F(HfeIndexTest, FieldsLoopRequeuesImportingHashtableHash) {
     runImportingRequeue(true);
 }
+
+/* Scenario 5 (requeue counter at the visit): the stat counts a requeued hash when the pass visits it, not when it
+ * pops it. Three due hashes in one importing slot pop in one batch. The pass starts one second in the past with a
+ * zero time limit, so it stops after its first visit. Only that hash is visited and counted. The two unvisited hashes
+ * are reinserted at their estimate, and the next pass visits and counts each of them once. The hash keys share a
+ * hash tag, so they map to one slot in cluster mode too. */
+TEST_F(HfeIndexTest, FieldsLoopCountsRequeueAtVisit) {
+    monotonicInit();
+    const char *names[3] = {"{t}h1", "{t}h2", "{t}h3"};
+    robj *o[3];
+    sds probe = sdsnew(names[0]);
+    int didx = getKVStoreIndexForKey(probe);
+    sdsfree(probe);
+    /* The importing flag is set only on an empty slot, so set it before the first hash joins the DB. */
+    kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 1);
+    for (int i = 0; i < 3; i++) {
+        o[i] = newHash(names[i], false);
+        giveToKeyspace(o[i]);
+        dbIndexTrack(db, o[i]);
+    }
+    mstime_t saved = server.mstime;
+
+    /* newHash sets f1 at mstime() + HFE_IDX_TTL, so every f1 is due at due_now. */
+    mstime_t due_now = mstime() + HFE_IDX_TTL + 1000;
+    server.mstime = due_now;
+    long long before = server.stat_hfe_fields_requeued;
+
+    /* Start in the past, so the first visit overruns the zero limit and stops the pass. */
+    long visited = 0, reclaimed = 0;
+    activeExpireFieldsDb(db, getMonotonicUs() - 1000000, 0, &visited, &reclaimed);
+    EXPECT_EQ(visited, 1);
+    EXPECT_EQ(reclaimed, 0);
+    EXPECT_EQ(server.stat_hfe_fields_requeued - before, 1);
+
+    /* The unvisited hashes are due again. Each is requeued and counted once when the next pass visits it. */
+    visited = 0;
+    reclaimed = 0;
+    activeExpireFieldsDb(db, getMonotonicUs(), 1000000000LL, &visited, &reclaimed);
+    EXPECT_EQ(visited, 2);
+    EXPECT_EQ(reclaimed, 0);
+    EXPECT_EQ(server.stat_hfe_fields_requeued - before, 3);
+    for (int i = 0; i < 3; i++) {
+        EXPECT_EQ(hashTypeGetTrackedExpiry(o[i]), due_now + ACTIVE_EXPIRE_REQUEUE_MS);
+        EXPECT_EQ(hashTypeLength(o[i]), 2u);
+    }
+    expectCheckOk();
+
+    /* Restore the state the import left: clear the flag and the test clock. */
+    kvstoreSetIsImporting(db->keys_with_volatile_items, didx, 0);
+    server.mstime = saved;
+}
