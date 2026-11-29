@@ -14,19 +14,20 @@
  * for it. The kvstore membership (keys_with_volatile_items) and the cache belong to the db.c entry points
  * (dbIndexSet, dbIndexRemove, dbIndexMarkNotIndexed), which call this interface after the cache is written.
  *
- * The index argument is the embedded serverDb.volatile_items_by_expiry. Entries are robj pointers. */
-typedef vset hfeIndex;
+ * The index is held by pointer in serverDb.volatile_items_by_expiry, so that SWAPDB and flushes move it as a
+ * pointer. The struct is defined in hfe_index.c. Entries are robj pointers. */
+typedef struct hfeIndex hfeIndex;
 
 /* Called by hfeIndexPopDue() for each hash it removes. Returns 1 to count the hash as popped. */
 typedef int (*hfeIndexPopFunc)(robj *o, void *ctx);
 /* Called by hfeIndexIterate() for each hash. Returns false to stop the walk. */
 typedef bool (*hfeIndexVisitFunc)(robj *o, void *ctx);
 
-/* Makes 'idx' an empty index. The memory behind 'idx' is not read. */
-void hfeIndexInit(hfeIndex *idx);
+/* Creates an empty index. */
+hfeIndex *hfeIndexCreate(void);
 
-/* Removes every entry and frees what the index holds. The hashes are not touched. */
-void hfeIndexClear(hfeIndex *idx);
+/* Frees the buckets of the index and the index itself. The hashes are not touched. NULL is allowed. */
+void hfeIndexRelease(hfeIndex *idx);
 
 /* Adds 'o' at its cache. The cache is already written by the caller, and is never VOLATILE_TRACKED_NOT_INDEXED.
  * 'o' must not be in the index. */

@@ -464,7 +464,7 @@ sds hfeIndexCheckDb(serverDb *db) {
 
     if (!err) {
         hfeIndexCheckCtx cctx = {live, seen, NULL};
-        hfeIndexIterate(&db->volatile_items_by_expiry, hfeIndexCheckVisit, &cctx);
+        hfeIndexIterate(db->volatile_items_by_expiry, hfeIndexCheckVisit, &cctx);
         err = cctx.err;
     }
 
@@ -482,7 +482,7 @@ sds hfeIndexCheckDb(serverDb *db) {
     }
 
     size_t index_size = 0;
-    hfeIndexStats(&db->volatile_items_by_expiry, &index_size, NULL);
+    hfeIndexStats(db->volatile_items_by_expiry, &index_size, NULL);
     if (!err && index_size != raxSize(seen))
         err = sdsnew("HFE-INDEX-CHECK: index size does not match its entries");
     raxFree(live);

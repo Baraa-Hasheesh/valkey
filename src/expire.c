@@ -183,9 +183,9 @@ static int fieldExpirePopCallback(robj *o, void *ctx) {
 static bool fieldExpireIndexFrontIsDue(serverDb *db, mstime_t now) {
     size_t entries = 0;
     if (!db) return false;
-    hfeIndexStats(&db->volatile_items_by_expiry, &entries, NULL);
+    hfeIndexStats(db->volatile_items_by_expiry, &entries, NULL);
     if (entries == 0) return false;
-    return hfeIndexEarliestPossible(&db->volatile_items_by_expiry) <= now;
+    return hfeIndexEarliestPossible(db->volatile_items_by_expiry) <= now;
 }
 
 /* Re-inserts a hash the pass held out of the index, if it still exists in 'db', has volatile fields, and nobody
@@ -277,7 +277,7 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
         }
 
         pass->batch_count = 0;
-        if (hfeIndexPopDue(&db->volatile_items_by_expiry, fieldExpirePopCallback, now, batch_max, pass) == 0 ||
+        if (hfeIndexPopDue(db->volatile_items_by_expiry, fieldExpirePopCallback, now, batch_max, pass) == 0 ||
             pass->batch_count == 0) {
             break; /* The front estimate was due, but no hash is. */
         }

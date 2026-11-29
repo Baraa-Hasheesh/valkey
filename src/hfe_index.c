@@ -8,28 +8,37 @@ static long long hfeIndexGetExpiry(const void *entry) {
     return hashTypeGetTrackedExpiry(dbIndexUntag(entry));
 }
 
-void hfeIndexInit(hfeIndex *idx) {
-    vsetInit(idx);
+struct hfeIndex {
+    vset set;
+};
+
+hfeIndex *hfeIndexCreate(void) {
+    hfeIndex *idx = zmalloc(sizeof(*idx));
+    vsetInit(&idx->set);
+    return idx;
 }
 
-void hfeIndexClear(hfeIndex *idx) {
-    vsetClear(idx);
+void hfeIndexRelease(hfeIndex *idx) {
+    if (idx == NULL) return;
+    /* Only the buckets are freed, the entries are the robjs owned by the keyspace. */
+    vsetRelease(&idx->set);
+    zfree(idx);
 }
 
 void hfeIndexAdd(hfeIndex *idx, robj *o) {
     serverAssert(hashTypeGetTrackedExpiry(o) != VOLATILE_TRACKED_NOT_INDEXED);
-    bool added = vsetAddEntry(idx, hfeIndexGetExpiry, dbIndexTag(o));
+    bool added = vsetAddEntry(&idx->set, hfeIndexGetExpiry, dbIndexTag(o));
     serverAssert(added);
 }
 
 bool hfeIndexRemove(hfeIndex *idx, robj *o, long long tracked) {
     serverAssert(tracked != VOLATILE_TRACKED_NOT_INDEXED);
-    return vsetRemoveEntryWithExpiry(idx, hfeIndexGetExpiry, dbIndexTag(o), tracked);
+    return vsetRemoveEntryWithExpiry(&idx->set, hfeIndexGetExpiry, dbIndexTag(o), tracked);
 }
 
 bool hfeIndexUpdate(hfeIndex *idx, robj *oldo, robj *newo, long long old_expiry, long long new_expiry) {
     serverAssert(old_expiry != VOLATILE_TRACKED_NOT_INDEXED && new_expiry != VOLATILE_TRACKED_NOT_INDEXED);
-    return vsetUpdateEntry(idx, hfeIndexGetExpiry, dbIndexTag(oldo), dbIndexTag(newo), old_expiry, new_expiry);
+    return vsetUpdateEntry(&idx->set, hfeIndexGetExpiry, dbIndexTag(oldo), dbIndexTag(newo), old_expiry, new_expiry);
 }
 
 typedef struct {
@@ -43,26 +52,26 @@ static int hfeIndexPopAdapter(void *entry, void *ctx) {
 }
 
 size_t hfeIndexPopDue(hfeIndex *idx, hfeIndexPopFunc fn, mstime_t now, size_t max_count, void *ctx) {
-    if (!vsetIsValid(idx) || vsetIsEmpty(idx)) return 0;
-    if (vsetEarliestPossibleExpiry(idx, hfeIndexGetExpiry) > now) return 0;
+    if (!vsetIsValid(&idx->set) || vsetIsEmpty(&idx->set)) return 0;
+    if (vsetEarliestPossibleExpiry(&idx->set, hfeIndexGetExpiry) > now) return 0;
     hfeIndexPopCtx pc = {fn, ctx};
-    return vsetRemoveExpired(idx, hfeIndexGetExpiry, hfeIndexPopAdapter, now, max_count, &pc);
+    return vsetRemoveExpired(&idx->set, hfeIndexGetExpiry, hfeIndexPopAdapter, now, max_count, &pc);
 }
 
 long long hfeIndexEarliestPossible(hfeIndex *idx) {
-    serverAssert(!vsetIsEmpty(idx));
-    return vsetEarliestPossibleExpiry(idx, hfeIndexGetExpiry);
+    serverAssert(!vsetIsEmpty(&idx->set));
+    return vsetEarliestPossibleExpiry(&idx->set, hfeIndexGetExpiry);
 }
 
 void hfeIndexStats(hfeIndex *idx, size_t *entries, size_t *bytes) {
-    if (entries) *entries = vsetSize(idx);
-    if (bytes) *bytes = vsetMemUsage(idx);
+    if (entries) *entries = vsetSize(&idx->set);
+    if (bytes) *bytes = vsetMemUsage(&idx->set);
 }
 
 void hfeIndexIterate(hfeIndex *idx, hfeIndexVisitFunc fn, void *ctx) {
     vsetIterator it;
     void *entry;
-    vsetInitIterator(idx, &it);
+    vsetInitIterator(&idx->set, &it);
     while (vsetNext(&it, &entry)) {
         if (!fn(dbIndexUntag(entry), ctx)) break;
     }
@@ -70,5 +79,5 @@ void hfeIndexIterate(hfeIndex *idx, hfeIndexVisitFunc fn, void *ctx) {
 }
 
 size_t hfeIndexDefragStep(hfeIndex *idx, size_t cursor, void *(*defragfn)(void *)) {
-    return vsetScanDefrag(idx, cursor, defragfn);
+    return vsetScanDefrag(&idx->set, cursor, defragfn);
 }

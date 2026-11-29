@@ -216,7 +216,7 @@ void dbUpdateObjectWithVolatileItemsTracking(serverDb *db,
         if (cache != VOLATILE_TRACKED_NOT_INDEXED) {
             if (has_expiry_hint && hint < cache) {
                 hashTypeSetTrackedExpiry(o, hint);
-                bool updated = hfeIndexUpdate(&db->volatile_items_by_expiry, o, o, cache, hint);
+                bool updated = hfeIndexUpdate(db->volatile_items_by_expiry, o, o, cache, hint);
                 serverAssert(updated);
             }
         } else if (!had_volatile && has_expiry_hint) {
@@ -614,10 +614,10 @@ void dbIndexSet(serverDb *db, robj *o, long long expiry) {
     long long cache = hashTypeGetTrackedExpiry(o);
     if (cache == VOLATILE_TRACKED_NOT_INDEXED) {
         hashTypeSetTrackedExpiry(o, expiry);
-        hfeIndexAdd(&db->volatile_items_by_expiry, o);
+        hfeIndexAdd(db->volatile_items_by_expiry, o);
     } else if (expiry < cache) {
         hashTypeSetTrackedExpiry(o, expiry);
-        bool updated = hfeIndexUpdate(&db->volatile_items_by_expiry, o, o, cache, expiry);
+        bool updated = hfeIndexUpdate(db->volatile_items_by_expiry, o, o, cache, expiry);
         serverAssert(updated);
     }
 }
@@ -631,7 +631,7 @@ bool dbIndexRemove(serverDb *db, robj *o, long long tracked) {
     serverAssert(objectGetKey(o));
     kvstoreHashtableDelete(db->keys_with_volatile_items, getKVStoreIndexForKey(objectGetKey(o)), objectGetKey(o));
     bool removed = true;
-    if (tracked != VOLATILE_TRACKED_NOT_INDEXED) removed = hfeIndexRemove(&db->volatile_items_by_expiry, o, tracked);
+    if (tracked != VOLATILE_TRACKED_NOT_INDEXED) removed = hfeIndexRemove(db->volatile_items_by_expiry, o, tracked);
     /* A hash that still has a cache (it still has volatile fields) is now out of the index. */
     if (hashTypeHasVolatileFields(o)) hashTypeSetTrackedExpiry(o, VOLATILE_TRACKED_NOT_INDEXED);
     return removed;
@@ -649,7 +649,7 @@ void dbIndexMarkNotIndexed(serverDb *db, robj *o) {
  * when 'tracked' is the sentinel. */
 void dbIndexReplaceReallocated(serverDb *db, robj *oldo, robj *newo, long long tracked) {
     if (tracked == VOLATILE_TRACKED_NOT_INDEXED || oldo == newo) return;
-    bool updated = hfeIndexUpdate(&db->volatile_items_by_expiry, oldo, newo, tracked, tracked);
+    bool updated = hfeIndexUpdate(db->volatile_items_by_expiry, oldo, newo, tracked, tracked);
     serverAssert(updated);
 }
 
@@ -746,8 +746,9 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
             kvstoreEmpty(dbarray[j]->keys, callback);
             kvstoreEmpty(dbarray[j]->expires, callback);
             kvstoreEmpty(dbarray[j]->keys_with_volatile_items, callback);
-            /* The DB stays in use, so clear the index and keep it valid. */
-            vsetClear(&dbarray[j]->volatile_items_by_expiry);
+            /* The DB stays in use, so replace the index with an empty one. */
+            hfeIndexRelease(dbarray[j]->volatile_items_by_expiry);
+            dbarray[j]->volatile_items_by_expiry = hfeIndexCreate();
         }
         /* Because all keys of database are removed, reset average ttl. */
         resetDbExpiryState(dbarray[j]);
@@ -834,7 +835,7 @@ void discardTempDb(serverDb **tempDb) {
             kvstoreRelease(tempDb[i]->keys);
             kvstoreRelease(tempDb[i]->expires);
             kvstoreRelease(tempDb[i]->keys_with_volatile_items);
-            vsetRelease(&tempDb[i]->volatile_items_by_expiry);
+            hfeIndexRelease(tempDb[i]->volatile_items_by_expiry);
 
             /* These are expected to be empty on temporary databases */
             serverAssert(dictSize(tempDb[i]->blocking_keys) == 0);

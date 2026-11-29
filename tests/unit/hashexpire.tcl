@@ -5867,6 +5867,34 @@ start_server {tags {"hashexpire external:skip"}} {
         assert_equal 0 [get_keys_with_volatile_items r]
     }
 
+    test {HFE index: active expiry acts on the index after SWAPDB and FLUSHALL} {
+        # The index is held by each DB, so after SWAPDB the expiry pass must
+        # find the hash in the DB it moved to, and after a flush the new empty
+        # index must still take and expire new fields.
+        r flushall
+        r select 9
+        r hsetex h1 PX 200 FIELDS 1 f v
+        r swapdb 9 10
+        r select 10
+        hfe_index_ok r
+        wait_for_condition 100 50 {
+            [r dbsize] == 0
+        } else {
+            fail "a field of a hash moved by SWAPDB was not expired"
+        }
+        hfe_index_ok r
+        r flushall async
+        r hsetex h2 PX 200 FIELDS 1 f v
+        hfe_index_ok r
+        wait_for_condition 100 50 {
+            [r dbsize] == 0
+        } else {
+            fail "a field added after FLUSHALL ASYNC was not expired"
+        }
+        hfe_index_ok r
+        r select 9
+    }
+
     test {HFE index: DEBUG RELOAD rebuilds the index and keeps TTLs} {
         r flushall
         # Limit 2 for the whole test: hl (2 fields) stays a listpack and ht
