@@ -979,7 +979,8 @@ static doneStatus defragStageVolatileItemsIndex(monotime endtime, void *target, 
         return DEFRAG_NOT_DONE;
     }
     int dbid = (uintptr_t)target;
-    /* Re-read the index on every call: SWAPDB and flushes replace server.db[dbid]->volatile_items_by_expiry. */
+    /* This stage defrags the index buckets (the memefficiency defrag test).
+     * Re-read the index on every call: SWAPDB and flushes replace server.db[dbid]->volatile_items_by_expiry. */
     hfeIndex *set = server.db[dbid]->volatile_items_by_expiry;
     do {
         cursor = hfeIndexDefragStep(set, cursor, activeDefragAlloc);

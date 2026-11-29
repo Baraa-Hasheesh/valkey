@@ -153,8 +153,10 @@ void expireScanCallback(void *privdata, void *entry, int didx) {
     data->sampled++;
 }
 
-/* Hashes popped from the index in one hfeIndexPopDue() call. Popping a batch avoids restarting the walk of a
- * HASHTABLE bucket for every hash, which is quadratic when many hashes share a 16 ms window. */
+/* Hashes popped from the index in one hfeIndexPopDue() call. The batch (with the doubling start below) exists because
+ * one pop per hash overran the time budget (ledger hfe-expiry-finish:D1, finding P2). Popping a batch avoids
+ * restarting the walk of a HASHTABLE bucket for every hash, which is quadratic when many hashes share a 16 ms
+ * window. */
 #define ACTIVE_EXPIRE_FIELDS_BATCH 1024
 /* The first batch of a pass; it doubles after each batch up to ACTIVE_EXPIRE_FIELDS_BATCH. */
 #define ACTIVE_EXPIRE_FIELDS_BATCH_START 16
@@ -179,7 +181,9 @@ static int fieldExpirePopCallback(robj *o, void *ctx) {
     return 1;
 }
 
-/* True when the front of the DB's index is due. An empty index has no front. */
+/* True when the front of the DB's index is due. An empty index has no front. The fast cycle uses this as its gate,
+ * in place of the stale-percentage gate, whose INFO field changed meaning
+ * (hfe-expiry-pp3/B/V2 R15c; design-discussion/07). */
 static bool fieldExpireIndexFrontIsDue(serverDb *db, mstime_t now) {
     size_t entries = 0;
     if (!db) return false;
@@ -198,7 +202,9 @@ static void fieldExpireReinsertName(serverDb *db, sds name) {
     }
 }
 
-/* Re-inserts the held hashes and the popped but not yet visited ones, frees the names, and empties both lists. */
+/* Re-inserts the held hashes and the popped but not yet visited ones, frees the names, and empties both lists.
+ * The hold list and its rounds are kept for fairness: a lone big hash that stays due must not take the whole budget
+ * (V2:D1, tests/unit/hashexpire-fields-fairness.tcl). */
 static void fieldExpireReinsertHeld(fieldExpirePass *pass, size_t batch_from) {
     for (size_t i = batch_from; i < pass->batch_count; i++) {
         if (!pass->names[i]) continue;
@@ -214,7 +220,10 @@ static void fieldExpireReinsertHeld(fieldExpirePass *pass, size_t batch_from) {
     pass->held_count = 0;
 }
 
-/* SWAPDB moved the contents of db1 and db2. The hashes the running pass holds out of the index now live in the other
+/* The pass holds names outside the index, so SWAPDB must re-index them (hfe-expiry-pp3/B/V3 R14). No test runs
+ * SWAPDB while a FIELDS pass holds names; the SWAPDB tests that exist (hashexpire.tcl, memefficiency.tcl,
+ * HfeIndexTest.SwapDbMovesIndexWithHashes) do not cover this path.
+ * SWAPDB moved the contents of db1 and db2. The hashes the running pass holds out of the index now live in the other
  * serverDb, and nothing else would index them again, so re-insert them there. */
 void activeExpireFieldsOnSwapDb(serverDb *db1, serverDb *db2) {
     fieldExpirePass *pass = active_field_pass;
@@ -302,7 +311,8 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
                     hashTypeGetTrackedExpiry(o) == VOLATILE_TRACKED_NOT_INDEXED &&
                     (bgIteration_isEntryInuse(o) ||
                      kvstoreIsImporting(db->keys_with_volatile_items, getKVStoreIndexForKey(name)))) {
-                    /* The in-use and importing test runs here, once per name, before the reclaim. */
+                    /* The in-use and importing test runs here, once per name, before the reclaim: an in-use hash
+                     * is not reclaimed (finding P1, ledger hfe-expiry-finish). */
                     server.stat_hfe_fields_requeued++;
                     dbIndexSet(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
                 } else if (o && objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields(o) &&

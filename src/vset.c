@@ -722,7 +722,9 @@ void pvSort(pVector *pv, int (*compare)(const void *a, const void *b)) {
 
 #define VOLATILESET_BUCKET_INTERVAL_MAX (1LL << 13LL) // 2^13 = 8192 milliseconds
 #define VOLATILESET_BUCKET_INTERVAL_MIN (1LL << 4LL)  // 2^4 = 16 milliseconds
-/* A hashtable child larger than VSET_STRADDLE_WALK_MIN_SIZE whose window is still running is walked for due entries
+/* Straddle cursor and overdue-slack gate, kept (R11, R12): they cut expire CPU from 1711 ms to 163 ms on the straddle
+ * test (design-discussion/05, E3; ledger V2:D2).
+ * A hashtable child larger than VSET_STRADDLE_WALK_MIN_SIZE whose window is still running is walked for due entries
  * only once its earliest entry is overdue by VSET_STRADDLE_WALK_SLACK (ms), so a walk reclaims a batch instead of a few entries. */
 #define VSET_STRADDLE_WALK_MIN_SIZE 2048
 #define VSET_STRADDLE_WALK_SLACK (VOLATILESET_BUCKET_INTERVAL_MAX / 2)
