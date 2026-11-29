@@ -28,7 +28,7 @@ proc fairness_count_hlen_one {r prefix n} {
 
 start_server {tags {"hashexpire external:skip"}} {
     test {FIELDS fairness: due small hashes get a turn between two visits of a big due hash} {
-        # Scenario 1 (R14). The big hash has 200 due fields, so it takes 3 visits of
+        # The big hash has 200 due fields, so it takes 3 visits of
         # at most 80 fields. Its fields are due before the small hashes' fields, so it
         # is the index front. Every visit emits one hexpired event with the key name,
         # so the event order shows the visit order. The loop pops up to 1024 due hashes
@@ -122,7 +122,7 @@ start_server {tags {"hashexpire external:skip"}} {
     }
 
     test {FIELDS fairness: a hash with 200 due fields takes three visits (80-field cap kept)} {
-        # Keep-working (R14 read with R16): the per-key cap of 80 fields per visit is
+        # Keep-working: the per-key cap of 80 fields per visit is
         # unchanged. 200 due fields need visits of 80, 80 and 40.
         r flushall
         r config set hash-max-listpack-entries 128
@@ -166,7 +166,7 @@ start_server {tags {"hashexpire external:skip"}} {
 
 start_server {tags {"hashexpire external:skip slow"}} {
     test {FIELDS fairness: the time cap ends a pass with held hashes, and every key is still reclaimed} {
-        # Scenario 2 (R14, AC3). Every due hash has 200 due fields, so each visit hits the 80-field cap and
+        # Every due hash has 200 due fields, so each visit hits the 80-field cap and
         # holds its hash. The pass ends on the time limit (expired_time_cap_reached_count moves) while the
         # held list is non-empty. The held hashes are re-inserted when the pass ends, so later cycles finish
         # them. No key is lost, and DEBUG HFE-INDEX-CHECK is OK.

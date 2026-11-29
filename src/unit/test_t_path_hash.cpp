@@ -104,7 +104,7 @@ TEST_F(HashTrackedExpiry, HashtableSentinelAtVsetInitAndReadBack) {
 }
 
 /* Removing one of two volatile fields keeps the vset valid, so the cache is
- * unchanged (scenario 2 of the PS, the writer only changes the count). */
+ * unchanged (the writer only changes the count). */
 TEST_F(HashTrackedExpiry, HashtableRemoveOneOfTwoVolatileLeavesTrackedValue) {
     robj *o = NULL;
     makeVolatileHashtable(&o);
@@ -121,8 +121,8 @@ TEST_F(HashTrackedExpiry, HashtableRemoveOneOfTwoVolatileLeavesTrackedValue) {
 
 /* Removing the last volatile field empties the vset, and the existing code then
  * releases it (hashTypeFreeVolatileSet, t_hash.c). The cache goes with the vset,
- * so it reads as the sentinel. This conflicts with PS scenario 2 ("the hash still
- * has a valid vset"), so the reviewer must rule on it; see TESTS.md notes. */
+ * so it reads as the sentinel. A hash whose last volatile field is removed is therefore
+ * reported as having no valid vset. */
 TEST_F(HashTrackedExpiry, HashtableRemoveLastVolatileReadsSentinel) {
     robj *o = NULL;
     makeVolatileHashtable(&o);
@@ -250,7 +250,7 @@ TEST_F(HashTrackedExpiry, PathHashDupResetsCopyOnly) {
     decrRefCount(o);
 }
 
-/* Load-time invariant (finding #3): a raw hash listpack with leading metadata
+/* Load-time invariant: a raw hash listpack with leading metadata
  * is accepted only if its tracked entry is the 64-bit form that the writer
  * produces. The writer never emits a raw listpack with a count header and no
  * tracked entry, nor a minimally encoded tracked entry, so both must be rejected

@@ -1,6 +1,6 @@
 # HFE index: a slot delete removes the volatile hashes of that slot from the
-# per-DB index, on the primary and on the replica. Scenario 19 of the HFE index
-# task. DEBUG HFE-INDEX-CHECK replies OK only when the index matches the keyspace.
+# Per-DB index, on the primary and on the replica.
+# DEBUG HFE-INDEX-CHECK replies OK only when the index matches the keyspace.
 
 proc hfe_index_keys_with_volatile {r} {
     set line [$r info keyspace]

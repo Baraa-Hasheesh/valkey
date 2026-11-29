@@ -1,6 +1,6 @@
 # FIELDS gate with a RAX-encoded DB index. The index front bucket is keyed by
 # its window end (8192 ms wide), so a due hash in a window that is still open
-# must be reclaimed at its own expiry, not at the window end (R4, R17, R18, R19).
+# Must be reclaimed at its own expiry, not at the window end.
 
 # Hashes with a far-future field. More than VOLATILESET_VECTOR_BUCKET_MAX_SIZE
 # (127) of them turn the DB index's vector bucket into a RAX, so the front

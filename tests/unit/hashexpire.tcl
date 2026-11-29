@@ -5805,7 +5805,7 @@ start_server {tags {"hashexpire external:skip"}} {
         r hsetex src PX 100000 FIELDS 1 f v
         set payload [r dump src]
         # Delete src, so the only volatile hash left is h. RESTORE builds a fresh
-        # object with refcount 1 and dbSetValue takes the swap branch (scenario 23).
+        # object with refcount 1 and dbSetValue takes the swap branch.
         r del src
         r hsetex h PX 60000 FIELDS 1 g w
         r restore h 0 $payload REPLACE
@@ -5865,6 +5865,41 @@ start_server {tags {"hashexpire external:skip"}} {
         r flushall async
         hfe_index_ok r
         assert_equal 0 [get_keys_with_volatile_items r]
+    }
+
+    foreach mode {sync async} {
+        test "HFE index: FLUSHALL $mode emits no hexpired for fields that were due" {
+            r flushall
+            r config set notify-keyspace-events Ex
+            # Active expiry is off, so the fields are due but not reclaimed before the flush.
+            r debug set-active-expire 0
+            set at [expr {[clock milliseconds] + 300}]
+            for {set i 0} {$i < 100} {incr i} {
+                r hset "fl$i" f1 v1 keep 1
+                r hpexpireat "fl$i" $at FIELDS 1 f1
+            }
+            wait_for_condition 100 10 {
+                [clock milliseconds] > $at
+            } else {
+                fail "Clock did not pass the field deadline"
+            }
+            set rd [valkey_deferring_client]
+            $rd psubscribe __keyevent@*__:hexpired
+            $rd read
+            set before [s expired_fields]
+            r flushall $mode
+            hfe_index_ok r
+            r debug set-active-expire 1
+            # The canary's event shows that an expiry pass ran after the flush. An event
+            # for a flushed hash would be read before it.
+            r hset canary f v
+            r hpexpire canary 10 FIELDS 1 f
+            assert_equal {pmessage __keyevent@*__:hexpired __keyevent@9__:hexpired canary} [$rd read]
+            assert_equal [expr {$before + 1}] [s expired_fields]
+            hfe_index_ok r
+            $rd close
+            r config set notify-keyspace-events ""
+        }
     }
 
     test {HFE index: active expiry acts on the index after SWAPDB and FLUSHALL} {
@@ -5971,7 +6006,7 @@ start_server {tags {"hashexpire external:skip"}} {
         }
 
         test "HFE index: HPERSIST of one of several volatile fields keeps the hash indexed ($enc)" {
-            # Middle step of scenario 3: two volatile fields are left after the
+            # Middle step: two volatile fields are left after the
             # first HPERSIST, and one is left after the second. The hash stays
             # counted and the check replies OK both times.
             hfe_index_setup_enc r $enc

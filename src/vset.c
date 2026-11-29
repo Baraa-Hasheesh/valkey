@@ -722,8 +722,8 @@ void pvSort(pVector *pv, int (*compare)(const void *a, const void *b)) {
 
 #define VOLATILESET_BUCKET_INTERVAL_MAX (1LL << 13LL) // 2^13 = 8192 milliseconds
 #define VOLATILESET_BUCKET_INTERVAL_MIN (1LL << 4LL)  // 2^4 = 16 milliseconds
-/* Straddle cursor and overdue-slack gate, kept (R11, R12): they cut expire CPU from 1711 ms to 163 ms on the straddle
- * test (design-discussion/05, E3; ledger V2:D2).
+/* Straddle cursor and overdue-slack gate: without them a hashtable child whose window is still running is walked in
+ * full for every few newly due entries.
  * A hashtable child larger than VSET_STRADDLE_WALK_MIN_SIZE whose window is still running is walked for due entries
  * only once its earliest entry is overdue by VSET_STRADDLE_WALK_SLACK (ms), so a walk reclaims a batch instead of a few entries. */
 #define VSET_STRADDLE_WALK_MIN_SIZE 2048
@@ -1203,6 +1203,19 @@ static inline vsetBucket *insertToBucket_SINGLE(vsetGetExpiryFunc getExpiry, vse
     return bucket;
 }
 
+/* Index at which an entry expiring at `expiry` keeps a vector sorted by expiry (after equal expiries). */
+static inline uint32_t vsetVectorSortedPos(pVector *pv, vsetGetExpiryFunc getExpiry, long long expiry) {
+    uint32_t lo = 0, hi = pvLen(pv);
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (getExpiry(pvGet(pv, mid)) <= expiry)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 static inline vsetBucket *insertToBucket_VECTOR(vsetGetExpiryFunc getExpiry, vsetBucket *bucket, void *entry, long long expiry, int pos) {
     pVector *pv = vsetBucketVector(bucket);
     /* limit of the number of elements in a vector. */
@@ -1281,7 +1294,8 @@ static inline vsetBucket *insertToBucket_RAX(vsetGetExpiryFunc getExpiry, vsetBu
                 return insertToBucket_RAX(getExpiry, target, entry, expiry);
             }
         } else {
-            vsetBucket *new_bucket = insertToBucket_VECTOR(getExpiry, bucket, entry, expiry, -1);
+            /* Keep the child sorted by expiry: find the first entry that expires later than the new one. */
+            vsetBucket *new_bucket = insertToBucket_VECTOR(getExpiry, bucket, entry, expiry, (int)vsetVectorSortedPos(pv, getExpiry, expiry));
             if (new_bucket != bucket)
                 /* In order to avoid rax override, we directly change the node data */
                 // alternative: raxInsert(expiry_buckets, key, key_len, new_bucket, NULL);
@@ -1387,7 +1401,7 @@ static bool removeEntryFromRaxBucket(vsetBucket *rax_bucket, vsetGetExpiryFunc g
         }
         break;
     case VSET_BUCKET_VECTOR: {
-        vsetBucket *new_bucket = removeFromBucket_VECTOR(getExpiry, bucket, entry, 0, &removed, true);
+        vsetBucket *new_bucket = removeFromBucket_VECTOR(getExpiry, bucket, entry, 0, &removed, false);
         if (new_bucket != bucket) {
             if (vsetBucketType(new_bucket) == VSET_BUCKET_NONE) {
                 raxRemove(vsetBucketRax(rax_bucket), key, key_len, NULL);
@@ -1637,22 +1651,9 @@ static inline size_t vsetBucketRemoveExpired_RAX(vsetBucket **bucket, vsetGetExp
             count += vsetBucketRemoveExpired_SINGLE(&time_bucket, getExpiry, expiryFunc, now, max_count - count, ctx);
             break;
         case VSET_BUCKET_VECTOR: {
-            /* A child vector is not kept sorted, and a straddling window can hold a future entry before a due one.
-             * Sort it so the VECTOR scan, which stops at the first future entry, sees every due entry. A vector
-             * that is already in order (left so by an earlier visit) is only checked, which is linear. */
-            pVector *pv = vsetBucketVector(time_bucket);
-            bool sorted = true;
-            for (uint32_t i = 1; i < pvLen(pv); i++) {
-                if (getExpiry(pvGet(pv, i - 1)) > getExpiry(pvGet(pv, i))) {
-                    sorted = false;
-                    break;
-                }
-            }
-            if (!sorted) {
-                vsetSetExpiryGetter(getExpiry);
-                pvSort(pv, vsetCompareEntries);
-                vsetUnsetExpiryGetter();
-            }
+            /* A child vector is kept sorted by expiry (inserts go to their sorted position, removals keep the
+             * order), so the VECTOR scan, which stops at the first future entry, sees every due entry. A child
+             * with no due entry costs one getter call. */
             count += vsetBucketRemoveExpired_VECTOR(&time_bucket, getExpiry, expiryFunc, now, max_count - count, ctx);
             break;
         }
@@ -2008,17 +2009,19 @@ static inline vsetBucket *vsetBucketUpdateEntry_SINGLE(vsetBucket *bucket, vsetG
 }
 
 static inline vsetBucket *vsetBucketUpdateEntry_VECTOR(vsetBucket *bucket, vsetGetExpiryFunc getExpiry, void *old_entry, void *new_entry, long long old_expiry, long long new_expiry) {
-    UNUSED(getExpiry);
-    UNUSED(old_expiry);
-    UNUSED(new_expiry);
-
     pVector *pv = vsetBucketVector(bucket);
     uint32_t idx = pvFind(pv, old_entry);
     /* in case we did not locate the entry, just return NONE bucket */
     if (idx == pvLen(pv))
         return vsetBucketFromNone();
-    pvSet(pv, idx, new_entry);
-    return bucket;
+    if (old_expiry == new_expiry) {
+        pvSet(pv, idx, new_entry);
+        return bucket;
+    }
+    /* The expiry moved inside the same window: put the entry at its new sorted position. */
+    pv = pvRemoveAt(pv, idx);
+    pv = pvInsertAt(pv, new_entry, vsetVectorSortedPos(pv, getExpiry, new_expiry));
+    return vsetBucketFromVector(pv);
 }
 
 static inline vsetBucket *vsetBucketUpdateEntry_HASHTABLE(vsetBucket *bucket, vsetGetExpiryFunc getExpiry, void *old_entry, void *new_entry, long long old_expiry, long long new_expiry) {

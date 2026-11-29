@@ -6,7 +6,7 @@
 /* The per-DB index of hashes with volatile fields (hash field expiration), ordered by expiry.
  *
  * Why it exists: reclaim lag. Without it, the active expire of a targeted hashtable hash waited for a sampling scan:
- * p50 13.0 s, and 88 ms with the index (design-discussion/05).
+ * p50 13.0 s, and 88 ms with the index.
  *
  * Contract. The ordering key of an entry is the hash's tracked-expiry cache (hashTypeGetTrackedExpiry), which the
  * index reads through a getter, never a copy it owns. The cache is a lower bound of the earliest field expiry, except

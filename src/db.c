@@ -193,7 +193,7 @@ bool hfeIndexCacheAllowed(robj *o, long long cache) {
  * together with its header when the last volatile field goes. A transition adds or removes the hash.
  *
  * The hint and the rule exist because rescanning the fields on every listpack write cut its throughput by 56% to
- * 67% (design-discussion/07).
+ * 67%.
  * 'hint' is what the command wrote: an expiry (>= 0) is the smallest one it wrote to a field of this hash, and
  * VOLATILE_HINT_NONE means it wrote no expiry. The rule is the same for both encodings, and the cache is a lower
  * bound of the exact earliest field expiry (hashTypeGetExactEarliestExpiry), not an estimate. A listpack-to-hashtable

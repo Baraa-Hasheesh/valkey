@@ -179,7 +179,7 @@ class HfeIndexTest : public ::testing::Test {
         sdsfree(err);
     }
 
-    /* Scenario 4 (requeue, importing form): a due field of a hash in an importing
+    /* A due field of a hash in an importing
      * slot is not reclaimed by the FIELDS loop. The hash is re-queued at
      * now + ACTIVE_EXPIRE_REQUEUE_MS, before any cache write. The later reclaim
      * after the import is covered by the cluster test. */
@@ -212,7 +212,7 @@ class HfeIndexTest : public ::testing::Test {
     }
 };
 
-/* Scenario 11: a new DB has an empty index, and the fixture frees it. */
+/* A new DB has an empty index, and the fixture frees it. */
 TEST_F(HfeIndexTest, NewDbIndexIsEmpty) {
     EXPECT_TRUE((idxSize(db) == 0));
     EXPECT_EQ(idxSize(db), 0u);
@@ -250,7 +250,7 @@ static int hfeIdxCountSeen(const hfeIdxCollect *c, robj *o) {
     return n;
 }
 
-/* Scenario 12: hfeIndexStats reports the entry count and the bytes that vsetSize and vsetMemUsage report, and
+/* hfeIndexStats reports the entry count and the bytes that vsetSize and vsetMemUsage report, and
  * either output may be NULL. */
 TEST_F(HfeIndexTest, StatsAgreesWithVset) {
     robj *a = newHash("hA", false);
@@ -274,7 +274,7 @@ TEST_F(HfeIndexTest, StatsAgreesWithVset) {
     expectCheckOk();
 }
 
-/* Scenario 12: hfeIndexIterate visits each hash once with its untagged pointer, and stops when the visitor returns
+/* hfeIndexIterate visits each hash once with its untagged pointer, and stops when the visitor returns
  * false. An empty index is never visited. */
 TEST_F(HfeIndexTest, IterateVisitsEachHashOnceAndStopsOnFalse) {
     hfeIdxCollect none = {{NULL, NULL, NULL, NULL}, 0, 0};
@@ -301,7 +301,7 @@ TEST_F(HfeIndexTest, IterateVisitsEachHashOnceAndStopsOnFalse) {
     expectCheckOk();
 }
 
-/* Scenario 12: hfeIndexEarliestPossible is not later than the cache of any hash in a non-empty index. */
+/* hfeIndexEarliestPossible is not later than the cache of any hash in a non-empty index. */
 TEST_F(HfeIndexTest, EarliestPossibleIsNotLaterThanAnyCache) {
     robj *a = newHash("hA", false);
     robj *b = newHash("hB", true);
@@ -316,7 +316,7 @@ TEST_F(HfeIndexTest, EarliestPossibleIsNotLaterThanAnyCache) {
     expectCheckOk();
 }
 
-/* Scenario 12: hfeIndexPopDue on an empty index returns 0 and calls nothing. */
+/* hfeIndexPopDue on an empty index returns 0 and calls nothing. */
 TEST_F(HfeIndexTest, PopDueOnEmptyIndexReturnsZero) {
     hfeIdxCollect c = {{NULL, NULL, NULL, NULL}, 0, 0};
     size_t n = hfeIndexPopDue(db->volatile_items_by_expiry, hfeIdxPopVisit, mstime() + HFE_IDX_TTL * 10, 10, &c);
@@ -324,7 +324,7 @@ TEST_F(HfeIndexTest, PopDueOnEmptyIndexReturnsZero) {
     EXPECT_EQ(c.count, 0);
 }
 
-/* Scenario 12: hfeIndexPopDue with a front bound later than now returns 0, calls nothing, and removes nothing.
+/* hfeIndexPopDue with a front bound later than now returns 0, calls nothing, and removes nothing.
  * Two hashes are due at T + HFE_IDX_TTL and one at T + 10 * HFE_IDX_TTL. */
 TEST_F(HfeIndexTest, PopDueNotYetDueReturnsZero) {
     long long T = mstime();
@@ -346,7 +346,7 @@ TEST_F(HfeIndexTest, PopDueNotYetDueReturnsZero) {
     expectCheckOk();
 }
 
-/* Scenario 12: hfeIndexPopDue pops the due hashes, passes their untagged pointers to the callback, and leaves the
+/* hfeIndexPopDue pops the due hashes, passes their untagged pointers to the callback, and leaves the
  * later hash in the index. A popped hash is then re-queued the way the expire pass does it (mark not indexed, then
  * set at now + ACTIVE_EXPIRE_REQUEUE_MS). */
 TEST_F(HfeIndexTest, PopDueRemovesDueHashesAndKeepsLaterOne) {
@@ -389,7 +389,7 @@ TEST_F(HfeIndexTest, PopDueRemovesDueHashesAndKeepsLaterOne) {
     server.mstime = saved;
 }
 
-/* Scenario 12: hfeIndexPopDue pops at most max_count hashes. */
+/* hfeIndexPopDue pops at most max_count hashes. */
 TEST_F(HfeIndexTest, PopDueHonorsMaxCount) {
     long long T = mstime();
     robj *a = newHash("hA", false);
@@ -412,7 +412,7 @@ TEST_F(HfeIndexTest, PopDueHonorsMaxCount) {
     server.mstime = saved;
 }
 
-/* Scenario 1, listpack form: one entry, cache near now + HFE_IDX_TTL. */
+/* Listpack form: one entry, cache near now + HFE_IDX_TTL. */
 TEST_F(HfeIndexTest, TrackListpackAddsOneEntryWithCache) {
     robj *o = newHash("h1", false);
     long long now = mstime();
@@ -427,7 +427,7 @@ TEST_F(HfeIndexTest, TrackListpackAddsOneEntryWithCache) {
     expectCheckOk();
 }
 
-/* Scenario 1, hashtable form: one entry, cache set and not the sentinel. */
+/* Hashtable form: one entry, cache set and not the sentinel. */
 TEST_F(HfeIndexTest, TrackHashtableAddsOneEntryWithCache) {
     robj *o = newHash("h1", true);
     ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
@@ -438,7 +438,7 @@ TEST_F(HfeIndexTest, TrackHashtableAddsOneEntryWithCache) {
     expectCheckOk();
 }
 
-/* Scenario 2: a second track on the same hash changes nothing. */
+/* A second track on the same hash changes nothing. */
 TEST_F(HfeIndexTest, TrackTwiceIsIdempotent) {
     robj *o = newHash("h1", false);
     dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
@@ -450,7 +450,7 @@ TEST_F(HfeIndexTest, TrackTwiceIsIdempotent) {
     expectCheckOk();
 }
 
-/* Scenario 3: the field TTL is moved earlier. The track repositions the entry
+/* The field TTL is moved earlier. The track repositions the entry
  * and the cache follows the new earliest expiry. The entry must be filed under
  * the new expiry, which dbIndexRemove proves: removal by the new cache works
  * only if the vset holds the entry at that position. */
@@ -470,7 +470,7 @@ TEST_F(HfeIndexTest, TrackAfterEarlierMoveUpdatesCache) {
     EXPECT_EQ(idxSize(db), 0u);
 }
 
-/* Scenario 3, ordering: after B's earlier move, B is the first entry in the
+/* Ordering: after B's earlier move, B is the first entry in the
  * index (A is at now + HFE_IDX_TTL, B moved from 90000 to 30000). */
 TEST_F(HfeIndexTest, TrackEarlierMoveFilesEntryFirst) {
     robj *a = newHash("hA", false);
@@ -491,7 +491,7 @@ TEST_F(HfeIndexTest, TrackEarlierMoveFilesEntryFirst) {
     expectCheckOk();
 }
 
-/* Scenario 4: the field TTL is moved later. The track changes nothing, and the
+/* The field TTL is moved later. The track changes nothing, and the
  * cache stays earlier than the new field expiry, which the check allows. */
 TEST_F(HfeIndexTest, TrackAfterLaterMoveKeepsCache) {
     robj *o = newHash("h1", false);
@@ -505,7 +505,7 @@ TEST_F(HfeIndexTest, TrackAfterLaterMoveKeepsCache) {
     expectCheckOk();
 }
 
-/* Scenario 5, listpack: two volatile fields. The captured cache is passed to
+/* Listpack: two volatile fields. The captured cache is passed to
  * the untrack made by the write that drops the last volatile field. */
 TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldListpack) {
     robj *o = newHash("h1", false);
@@ -526,7 +526,7 @@ TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldListpack) {
     expectCheckOk();
 }
 
-/* Scenario 5, hashtable: after the last volatile field is removed, the index is
+/* Hashtable: after the last volatile field is removed, the index is
  * empty and the cache reads as the sentinel. */
 TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldHashtable) {
     robj *o = newHash("h1", true);
@@ -546,7 +546,7 @@ TEST_F(HfeIndexTest, UntrackAfterLastVolatileFieldHashtable) {
     expectCheckOk();
 }
 
-/* Scenario 5, hashtable, the write-back case: the untrack runs while the hash
+/* Hashtable, the write-back case: the untrack runs while the hash
  * still has volatile fields, so the helper writes the sentinel back. The hash
  * leaves the kvstore and the index, keeps its volatile fields, and reads as the
  * sentinel. */
@@ -566,7 +566,7 @@ TEST_F(HfeIndexTest, UntrackWithVolatileFieldsLeftWritesSentinel) {
     expectCheckOk();
 }
 
-/* Scenario 6: dbIndexRemove with a tracked value that is not in the index
+/* dbIndexRemove with a tracked value that is not in the index
  * returns false and does not assert, and the index keeps its entries. The
  * expiry only selects the bucket: within a bucket vset matches the entry by
  * pointer (removeFromBucket_SINGLE and _VECTOR in vset.c). So a wrong expiry
@@ -584,7 +584,7 @@ TEST_F(HfeIndexTest, UntrackAtNonIndexedHashReturnsFalse) {
     EXPECT_EQ(hashTypeGetTrackedExpiry(a), tracked_a);
 }
 
-/* Scenario 6, the other case: a hash that was never indexed. The untrack with
+/* The other case: a hash that was never indexed. The untrack with
  * a non-sentinel value returns false, and the index stays empty. */
 TEST_F(HfeIndexTest, UntrackAtUnindexedHashReturnsFalse) {
     robj *o = newHash("h1", false);
@@ -603,7 +603,7 @@ TEST_F(HfeIndexTest, UntrackUsesOwnCache) {
     expectCheckOk();
 }
 
-/* Scenario 7: a hashtable hash that lost its volatile fields (cache is the
+/* A hashtable hash that lost its volatile fields (cache is the
  * sentinel) goes back into the index when it gets a volatile field again. */
 TEST_F(HfeIndexTest, TrackAgainAfterLosingVolatileFields) {
     robj *o = newHash("h1", true);
@@ -622,7 +622,7 @@ TEST_F(HfeIndexTest, TrackAgainAfterLosingVolatileFields) {
     expectCheckOk();
 }
 
-/* Scenario 8, sentinel side: dbIndexMarkNotIndexed puts a volatile
+/* Sentinel side: dbIndexMarkNotIndexed puts a volatile
  * hash in the kvstore and writes the sentinel, and it is not in the index. */
 TEST_F(HfeIndexTest, TrackAtSentinelLeavesHashOutOfIndex) {
     robj *o = newHash("h1", false);
@@ -632,7 +632,7 @@ TEST_F(HfeIndexTest, TrackAtSentinelLeavesHashOutOfIndex) {
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
 }
 
-/* Scenario 8, sentinel side, negative: a volatile hash left at the sentinel is
+/* Sentinel side, negative: a volatile hash left at the sentinel is
  * not in the index, so the check reports it by key name. */
 TEST_F(HfeIndexTest, CheckReportsVolatileHashAtSentinel) {
     robj *o = newHash("h1", false);
@@ -640,7 +640,7 @@ TEST_F(HfeIndexTest, CheckReportsVolatileHashAtSentinel) {
     expectCheckFails("h1");
 }
 
-/* Scenario 8, sentinel side, positive: a hash with no volatile fields that is in
+/* Sentinel side, positive: a hash with no volatile fields that is in
  * the kvstore with the sentinel cache passes the check. The field is deleted
  * first, because dbIndexSet asserts the hash is volatile. */
 TEST_F(HfeIndexTest, CheckAcceptsNonVolatileHashWithSentinel) {
@@ -655,7 +655,7 @@ TEST_F(HfeIndexTest, CheckAcceptsNonVolatileHashWithSentinel) {
     expectCheckOk();
 }
 
-/* Scenario 8, expiry side: dbIndexSet with a real expiry adds one entry
+/* Expiry side: dbIndexSet with a real expiry adds one entry
  * whose cache is that expiry. The expiry is the field's own expiry, so the cache
  * is not later than the bound. */
 TEST_F(HfeIndexTest, TrackAtExpiryAddsEntryWithGivenCache) {
@@ -667,7 +667,7 @@ TEST_F(HfeIndexTest, TrackAtExpiryAddsEntryWithGivenCache) {
     expectCheckOk();
 }
 
-/* Scenario 9(a): a volatile hash in the kvstore but not in the index is
+/* A volatile hash in the kvstore but not in the index is
  * reported with its key name. */
 TEST_F(HfeIndexTest, CheckReportsVolatileHashMissingFromIndex) {
     robj *o = newHash("h1", false);
@@ -680,7 +680,7 @@ TEST_F(HfeIndexTest, CheckReportsVolatileHashMissingFromIndex) {
     EXPECT_EQ(idxSize(db), size_before);
 }
 
-/* Scenario 9(b): an index entry whose hash is gone from the kvstore is reported.
+/* An index entry whose hash is gone from the kvstore is reported.
  * The check does not dereference the entry, so the message names the pointer,
  * not a key. The check leaves the index and the cache unchanged. */
 TEST_F(HfeIndexTest, CheckReportsIndexEntryWithoutKvstoreHash) {
@@ -694,7 +694,7 @@ TEST_F(HfeIndexTest, CheckReportsIndexEntryWithoutKvstoreHash) {
     EXPECT_EQ(idxSize(db), size_before);
 }
 
-/* Scenario 9(c): a cache later than the earliest field expiry is reported
+/* A cache later than the earliest field expiry is reported
  * (the check is strict in this task). The check leaves the cache unchanged. */
 TEST_F(HfeIndexTest, CheckReportsCacheLaterThanBound) {
     robj *o = newHash("h1", false);
@@ -709,7 +709,7 @@ TEST_F(HfeIndexTest, CheckReportsCacheLaterThanBound) {
     EXPECT_EQ(idxSize(db), size_before);
 }
 
-/* Scenario 4 (check text): a tracked size that does not match the entries is reported with the base text, exactly.
+/* A tracked size that does not match the entries is reported with the base text, exactly.
  * The size is skewed by hand, so this passes on base too. It guards a fix that counts the entries instead of reading
  * the tracked size, or one that changes the message. The skew is undone before any assertion, so a failure cannot
  * leave the index inconsistent at TearDown. vsetSize's own assert is off for the skewed size. */
@@ -728,8 +728,8 @@ TEST_F(HfeIndexTest, CheckReportsSizeMismatchWithBaseText) {
     expectCheckOk();
 }
 
-/* Scenario 10: memory of index entries at 24h, 30d and 1y spreads. Prints the
- * numbers for the PR (N2). Asserts only that the usage is positive. */
+/* Memory of index entries at 24h, 30d and 1y spreads. Prints the
+ * numbers for the memory report. Asserts only that the usage is positive. */
 TEST_F(HfeIndexTest, MemorySweepOfIndexEntries) {
     static const long long spans[3] = {24LL * 3600 * 1000, 30LL * 24 * 3600 * 1000, 365LL * 24 * 3600 * 1000};
     static const char *names[3] = {"24h", "30d", "1y"};
@@ -780,7 +780,7 @@ static robj *addIndexedHash(serverDb *d, const char *key) {
     return o;
 }
 
-/* Scenario 1 (SWAPDB): the index entries follow the hashes. dbSwapDatabases is
+/* The index entries follow the hashes. dbSwapDatabases is
  * the production path. After the swap the hash is in server.db[1], so the index
  * entry must be in server.db[1] too, and server.db[0] must have none. The swap
  * is undone before the end, so the fixture frees its own DB. */
@@ -824,7 +824,7 @@ TEST_F(HfeIndexTest, SwapDbMovesIndexWithHashes) {
 /* Whole-DB and pointer-move paths (t5). The keyspace owns the hashes it holds
  * (giveToKeyspace), so kvstoreRelease frees them once, and TearDown does not. */
 
-/* t5 scenario 2: sync empty (emptyDbStructure, as FLUSHDB and FLUSHALL do)
+/* Sync empty (emptyDbStructure, as FLUSHDB and FLUSHALL do)
  * must clear the index at the same point it empties the kvstore. */
 TEST_F(HfeIndexTest, SyncEmptyClearsIndex) {
     robj *a = newHash("h1", true);
@@ -862,8 +862,7 @@ TEST_F(HfeIndexTest, SyncEmptyClearsIndex) {
     }
 }
 
-/* t5 scenario 7 (refcount-1 swap path of dbSetValue, reached through
- * dbReplaceValue): a keyspace hash with volatile fields is in the index. The
+/* A keyspace hash with volatile fields is in the index. The
  * value is replaced by a non-volatile hash. The old entry must leave the index,
  * because after the swap the keyspace robj carries the new payload and cache. */
 TEST_F(HfeIndexTest, ReplaceValueSwapPathUntracksOldRobj) {
@@ -884,7 +883,7 @@ TEST_F(HfeIndexTest, ReplaceValueSwapPathUntracksOldRobj) {
     if (idxSize(db) == 0) expectCheckOk();
 }
 
-/* t5 scenario 3, async flush: emptyDbAsync cannot run in the unit binary (it
+/* Async flush: emptyDbAsync cannot run in the unit binary (it
  * needs the bio threads), so this performs the same detach and install by hand,
  * then calls lazyfreeFreeDatabase directly. The index goes to the lazyfree job
  * as a heap copy, and the job frees only its buckets. The entry is a keyspace
@@ -919,7 +918,7 @@ TEST_F(HfeIndexTest, AsyncFlushDetachesIndexAndFreesBuckets) {
     expectCheckOk();
 }
 
-/* t5 scenario 5/6, realloc helper: old == new with a tracked entry is a no-op
+/* Realloc helper: old == new with a tracked entry is a no-op
  * on the index, and the entry stays findable under its cache. */
 TEST_F(HfeIndexTest, ReplaceReallocatedSameObjectKeepsEntry) {
     robj *o = newHash("h1", true);
@@ -932,7 +931,7 @@ TEST_F(HfeIndexTest, ReplaceReallocatedSameObjectKeepsEntry) {
     EXPECT_EQ(idxSize(db), 0u);
 }
 
-/* t5 scenario 6, realloc with a sentinel robj: a hash that is not in the index
+/* Realloc with a sentinel robj: a hash that is not in the index
  * is moved with the sentinel cache. The index is unchanged, and its size is the
  * same. The tracked entry of hash A is not touched. */
 TEST_F(HfeIndexTest, ReplaceReallocatedSentinelLeavesIndexUnchanged) {
@@ -947,7 +946,7 @@ TEST_F(HfeIndexTest, ReplaceReallocatedSentinelLeavesIndexUnchanged) {
     EXPECT_EQ(idxSize(db), 0u);
 }
 
-/* t5 scenario 5, moved pointer through the production caller: setExpire adds
+/* Moved pointer through the production caller: setExpire adds
  * an expire to an indexed hash with volatile fields. objectSetExpire reallocates
  * the robj (the expire field grows it), so the index entry must move to the new
  * pointer under the same cache. Valgrind proves the old pointer is not read. */
@@ -972,7 +971,7 @@ TEST_F(HfeIndexTest, SetExpireReallocMovesIndexedHash) {
     }
 }
 
-/* t5 scenario 7, shared path of dbSetValue: the OLD value is shared (refcount
+/* Shared path of dbSetValue: the OLD value is shared (refcount
  * 2), and the new value is a fresh non-volatile hash with refcount 1. The
  * else branch then reuses the new value's ptr (object.c objectSetKeyAndExpire),
  * so nothing panics. The old entry must leave the index before the replace. */
@@ -1005,7 +1004,7 @@ TEST_F(HfeIndexTest, ReplaceValueSharedOldPathUntracksOldRobj) {
     decrRefCount(o);
 }
 
-/* Scenario 11, RAX shrink: a hashtable hash with 150 volatile fields has a RAX
+/* RAX shrink: a hashtable hash with 150 volatile fields has a RAX
  * field vset of two buckets more than one window apart, so the index files it
  * under the exact minimum of the near fields. The near fields are added after
  * the far ones, in descending expiry order, so the near bucket vector is not
@@ -1065,8 +1064,8 @@ TEST_F(HfeIndexTest, TrackRaxShrinkKeepsExactMinimum) {
  * per test, and the fixture restores it). Expiries are anchored in the future. Each encoding gets its own key,
  * and the hash is untracked before the next one is indexed, so the index holds one hash at a time. */
 
-/* Case 1 (expiry hint, indexed): an earlier hint moves the cache and the entry to the hint (Scenarios 1 and 3),
- * and a later hint keeps the cache and the entry (Scenario 2). Both encodings, the same rule. The hashtable
+/* Case 1 (expiry hint, indexed): an earlier hint moves the cache and the entry to the hint,
+ * and a later hint keeps the cache and the entry. Both encodings, the same rule. The hashtable
  * earlier hint passes at the base too, where the estimate happens to equal the hint. */
 TEST_F(HfeIndexTest, HelperPathCase1ExpiryHint) {
     server.enable_debug_assert = 1;
@@ -1370,7 +1369,7 @@ TEST_F(HfeIndexTest, DefragWalkMovesBucketsKeepsEntries) {
     zfree(exps);
 }
 
-/* Scenario 4 (requeue, importing): listpack and hashtable forms. */
+/* Listpack and hashtable forms. */
 TEST_F(HfeIndexTest, FieldsLoopRequeuesImportingListpackHash) {
     runImportingRequeue(false);
 }
@@ -1379,7 +1378,7 @@ TEST_F(HfeIndexTest, FieldsLoopRequeuesImportingHashtableHash) {
     runImportingRequeue(true);
 }
 
-/* Scenario 5 (requeue counter at the visit): the stat counts a requeued hash when the pass visits it, not when it
+/* The stat counts a requeued hash when the pass visits it, not when it
  * pops it. Three due hashes in one importing slot pop in one batch. The pass starts one second in the past with a
  * zero time limit, so it stops after its first visit. Only that hash is visited and counted. The two unvisited hashes
  * are reinserted at their estimate, and the next pass visits and counts each of them once. The hash keys share a
@@ -1430,7 +1429,7 @@ TEST_F(HfeIndexTest, FieldsLoopCountsRequeueAtVisit) {
     server.mstime = saved;
 }
 
-/* Scenario 1 (fields pass, empty index): an empty index has no due front, so the pass returns false at once, visits
+/* An empty index has no due front, so the pass returns false at once, visits
  * nothing and reclaims nothing. The empty check runs before hfeIndexEarliestPossible, which asserts a non-empty index,
  * so this also fails if that check is dropped once the assert is added. */
 TEST_F(HfeIndexTest, FieldsPassOnEmptyIndexVisitsNothing) {

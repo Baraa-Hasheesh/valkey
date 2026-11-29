@@ -167,7 +167,7 @@ start_cluster 2 0 {tags {external:skip cluster}} {
     }
 
     test "FIELDS loop: a write with no expiry to a requeued listpack hash keeps the index check OK" {
-        # Scenario 7 (requeue, write with hint NONE). The hash is a listpack with one due
+        # Requeue, write with hint NONE. The hash is a listpack with one due
         # volatile field and one plain field. Its slot is importing to the target, and the
         # target's FIELDS loop requeues it at now + ACTIVE_EXPIRE_REQUEUE_MS, so its cache is
         # later than its earliest field expiry. The source still owns the slot during the

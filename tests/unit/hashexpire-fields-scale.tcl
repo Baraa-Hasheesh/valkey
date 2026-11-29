@@ -1,7 +1,7 @@
 # FIELDS active expiry scale run: 100000 hashes with a far-future field and
 # 1000 hashes with a field due in 100 ms. The due fields must be reclaimed in
 # bounded time, so the cycle cost follows the due hashes and not the volatile
-# hashes (R19, R28). Kept in its own file because it is slow.
+# Hashes. Kept in its own file because it is slow.
 
 start_server {tags {"hashexpire external:skip slow"}} {
     test {FIELDS scale: 1000 due hashes among 100000 volatile hashes are reclaimed} {
@@ -63,10 +63,10 @@ start_server {tags {"hashexpire external:skip slow"}} {
 
 start_server {tags {"hashexpire external:skip slow"}} {
     test {FIELDS budget: a time cap mid-DB leaves due hashes for the next cycle} {
-        # Scenario 3 (R16). Active expire is off while about 100000 hashes come due,
+        # Active expire is off while about 100000 hashes come due,
         # so the first cycle has the whole DB to do. The time cap must stop it
         # mid-DB (expired_time_cap_reached_count moves), and the rest are reclaimed
-        # on later cycles. Uses the existing INFO counter, no new C code (C4 rejected).
+        # On later cycles. Uses the existing INFO counter, no new C code.
         # Under valgrind a smaller DB still hits the cap, and the wait is longer.
         r flushall
         r config set hash-max-listpack-entries 128
@@ -145,7 +145,7 @@ start_server {tags {"hashexpire external:skip slow"}} {
 
 start_server {tags {"hashexpire external:skip slow"}} {
     test {FIELDS budget: a lone hash with many due fields drains within the budget} {
-        # Scenario 4 (P2). One hash whose fields are all due at once, and nothing
+        # One hash whose fields are all due at once, and nothing
         # else to do. The budget is almost unused, so the pass must keep visiting
         # the hash until it is empty, and not take only 80 fields per cycle. On the
         # review's measure, 100000 fields took 31.4 s with the hash held per cycle,
@@ -186,7 +186,7 @@ start_server {tags {"hashexpire external:skip slow"}} {
 
 start_server {tags {"hashexpire external:skip slow"}} {
     test {FIELDS reclaim: 100000 hashes due in one window are all reclaimed in bounded time} {
-        # Scenario 5 (P1). Every hash has one field due at the same ms, set with an
+        # Every hash has one field due at the same ms, set with an
         # absolute deadline, so they all sit in one index bucket. Reclaiming them must
         # cost about the number of hashes, not its square. The review measured 46614 of
         # 100000 reclaimed in 16 s on head, against all of them in 75 ms on base. The

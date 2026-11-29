@@ -1235,7 +1235,7 @@ static void straddle_free(mock_entry **entries, int n) {
     for (int i = 0; i < n; i++) mockFreeEntry(entries[i]);
 }
 
-/* Scenario 2: RAX set, front window contains now, one due and one future entry.
+/* RAX set, front window contains now, one due and one future entry.
  * max_count 1 removes only the due entry. A later call with a larger max_count
  * must not take the future entry. */
 TEST_F(VsetTest, TestVsetRaxStraddlingFrontRemovesOnlyDueEntry) {
@@ -1270,7 +1270,7 @@ TEST_F(VsetTest, TestVsetRaxStraddlingFrontRemovesOnlyDueEntry) {
     straddle_free(entries, idx);
 }
 
-/* Scenario 3: RAX set, front window contains now, but every entry is in the
+/* RAX set, front window contains now, but every entry is in the
  * future. Nothing is removed, and the call returns at once. */
 TEST_F(VsetTest, TestVsetRaxStraddlingFrontNoDueEntryRemovesNothing) {
     vset set;
@@ -1298,7 +1298,7 @@ TEST_F(VsetTest, TestVsetRaxStraddlingFrontNoDueEntryRemovesNothing) {
     straddle_free(entries, idx);
 }
 
-/* Scenario 4: RAX set whose only bucket is a hashtable (128 entries, all in one
+/* RAX set whose only bucket is a hashtable (128 entries, all in one
  * 16 ms bin, so the vector cannot split). Half the entries are due and half are
  * in the future. Only the due half may be removed. */
 TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontRemovesOnlyDueEntries) {
@@ -1524,8 +1524,11 @@ TEST_F(VsetTest, TestVsetRaxStraddlingUnsortedVectorDueAfterFuture) {
  * 200 entries are due at STRADDLE_DUE and 1000 are due later at STRADDLE_FUTURE.
  * All 1200 are in one 16 ms bin, so the child is a HT bucket that holds due and
  * non-due entries. Calls with max_count 1 at STRADDLE_NOW each remove at most one
- * due entry and stop early, so the next call walks the non-due entries again. A
- * fix that does not rewalk them on every call keeps the getter total near n. A
+ * due entry and stop early. A walk that resumes at its saved cursor visits each
+ * entry about once per pass, but a pass skips the due entries that share a bucket
+ * with the one it removed, so it takes several passes: the getter total varies with
+ * the hash seed, about 2.2n to 5.2n over 1000 runs. A walk that restarts on every
+ * call makes about 80n getter calls, so 20n separates the two. A
  * fix that removes nothing before the window end also passes. The removal count
  * during the window is therefore not asserted, only the total after the window
  * end, and that nothing is removed early. */
@@ -1552,8 +1555,7 @@ TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontRepeatedDueCallsBoundedWalk)
     }
     const long long loop_calls = straddle_getter_calls;
     ASSERT_EQ(straddle_removed_bad, 0);
-    /* Walking the whole table on every call makes far more getter calls than 5 * n. */
-    ASSERT_LT(loop_calls, 5LL * n);
+    ASSERT_LT(loop_calls, 20LL * n);
 
     /* At the window end every remaining entry is due. Drain them all. */
     now = 24576LL;

@@ -1,6 +1,6 @@
 set testmodule [file normalize tests/modules/postnotifications.so]
 
-# Runs the C1 test command. A server without it fails only the test that needs it.
+# Runs the postnotif.action test command. A server without it fails only the test that needs it.
 proc postnotif_action {args} {
     if {[catch {r postnotif.action {*}$args} res]} {
         fail "postnotif.action is not available: $res"
@@ -353,13 +353,13 @@ tags "modules" {
         }
 
         test {Test active hash field expire: SWAPDB from a post job while a hash is held} {
-            # Needs C1: postnotif.action <trigger-key> swapdb. The big hash is due in an earlier window,
+            # Uses postnotif.action <trigger-key> swapdb. The big hash is due in an earlier window,
             # so it is popped first and held after its 80-field visit. The trigger is due in a later
             # window, so its post job (SWAPDB 0 9) runs while the big hash is held.
             r flushall
             # The runtest client starts in db 9, so select db 0 explicitly before writing.
             r select 0
-            # Checked before any setting changes, so a missing C1 leaves the expire state as it was.
+            # Checked before any setting changes, so a server without postnotif.action leaves the expire state as it was.
             assert_equal OK [postnotif_action hexpired_act_swap swapdb]
             r debug set-active-expire 0
             r config set active-expire-effort 10
@@ -408,8 +408,49 @@ tags "modules" {
             r select 9
         }
 
+        foreach mode {sync async} {
+            test "Test active hash field expire: FLUSHALL $mode from a post job emits no hexpired for the popped hashes" {
+                r flushall
+                r config set notify-keyspace-events Ex
+                r debug set-active-expire 0
+                set trig [expr {$mode eq "sync" ? "hexpired_flush_t" : "hexpired_flusha_t"}]
+                # The trigger is due in an earlier index window (8192 ms) than the victims, so it
+                # is popped first, and the victims of its batch are popped before its post job
+                # runs FLUSHALL. The pass must then drop them, not reclaim or notify them.
+                set base [expr {[clock milliseconds] + 1000}]
+                r hset $trig f1 v1 keep 1
+                r hpexpireat $trig $base FIELDS 1 f1
+                for {set i 0} {$i < 50} {incr i} {
+                    r hset victim:$i f1 v1 keep 1
+                    r hpexpireat victim:$i [expr {$base + 9000}] FIELDS 1 f1
+                }
+                set rd [valkey_deferring_client]
+                $rd psubscribe __keyevent@*__:hexpired
+                $rd read
+                set before [postnotif_expired_fields]
+                wait_for_condition 400 50 {
+                    [clock milliseconds] > $base + 9100
+                } else {
+                    fail "Clock did not pass the field deadlines"
+                }
+                r debug set-active-expire 1
+                assert_equal "pmessage __keyevent@*__:hexpired __keyevent@9__:hexpired $trig" [$rd read]
+                # The post job ran inside the pass that sent the trigger's event, so an event for a
+                # victim would be read before the canary's.
+                r hset canary f v
+                r hpexpire canary 10 FIELDS 1 f
+                assert_equal {pmessage __keyevent@*__:hexpired __keyevent@9__:hexpired canary} [$rd read]
+                assert_equal 0 [r exists $trig]
+                assert_equal {} [r keys victim:*]
+                assert_equal [expr {$before + 2}] [postnotif_expired_fields]
+                assert_equal OK [r debug hfe-index-check]
+                $rd close
+                r config set notify-keyspace-events ""
+            }
+        }
+
         test {Test active hash field expire: a post job HSETs a held hash in the same pass, and the pass is bounded} {
-            # Needs C1: postnotif.action <trigger-key> hset <target-key>. The target is the held hash (200
+            # Uses postnotif.action <trigger-key> hset <target-key>. The target is the held hash (200
             # due fields, held after its first 80). The trigger is due in a later window. The post job's
             # HSET re-indexes the held hash, so it may be visited again in the pass. The test asserts the
             # bound (at most one visit per 80 due fields, plus one), not the hold.
@@ -454,7 +495,7 @@ tags "modules" {
         }
 
         test {Test active hash field expire: a post job HSETs the popped hash itself, and the pass is bounded} {
-            # Needs C1: postnotif.action <trigger-key> hset (target defaults to the trigger). The popped hash
+            # Uses postnotif.action <trigger-key> hset (target defaults to the trigger). The popped hash
             # is its own trigger: its first visit reclaims 80 fields, and the post job HSETs it while it is held.
             r flushall
             assert_equal OK [postnotif_action hexpired_act_self hset]

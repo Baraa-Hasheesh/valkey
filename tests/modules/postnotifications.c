@@ -193,6 +193,18 @@ static void KeySpace_PostNotificationReplaceHash(ValkeyModuleCtx *ctx, void *pd)
     ValkeyModule_FreeCallReply(rep);
 }
 
+static void KeySpace_PostNotificationFlushAll(ValkeyModuleCtx *ctx, void *pd) {
+    VALKEYMODULE_NOT_USED(pd);
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, "flushall", "!c", "sync");
+    ValkeyModule_FreeCallReply(rep);
+}
+
+static void KeySpace_PostNotificationFlushAllAsync(ValkeyModuleCtx *ctx, void *pd) {
+    VALKEYMODULE_NOT_USED(pd);
+    ValkeyModuleCallReply *rep = ValkeyModule_Call(ctx, "flushall", "!c", "async");
+    ValkeyModule_FreeCallReply(rep);
+}
+
 /* One-shot actions armed by "postnotif.action <trigger-key> <swapdb|hset> [<target-key>]". When the "hexpired"
  * post job of the trigger key runs, the action is performed once and cleared. */
 #define POSTNOTIF_MAX_ACTIONS 8
@@ -249,10 +261,10 @@ static int PostNotifActionCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **arg
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
 }
 
-/* On hexpired for a "hexpired_del_", "hexpired_set_", "hexpired_raw_", "hexpired_xdel_" or
- * "hexpired_xrep_" key, add a post notification job that deletes the key, replaces it with a
- * string, deletes another key, or replaces it with a new volatile hash, while the hash
- * fields are being reclaimed. */
+/* On hexpired for a "hexpired_del_", "hexpired_set_", "hexpired_raw_", "hexpired_xdel_",
+ * "hexpired_xrep_", "hexpired_flush_" or "hexpired_flusha_" key, add a post notification job that
+ * deletes the key, replaces it with a string, deletes another key, replaces it with a new volatile
+ * hash, or runs FLUSHALL SYNC or ASYNC, while the hash fields are being reclaimed. */
 static int KeySpace_NotificationHashFieldExpired(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key){
     VALKEYMODULE_NOT_USED(type);
 
@@ -274,6 +286,10 @@ static int KeySpace_NotificationHashFieldExpired(ValkeyModuleCtx *ctx, int type,
         job = KeySpace_PostNotificationDelVictim;
     } else if (strncmp(key_str, "hexpired_xrep_", 14) == 0) {
         job = KeySpace_PostNotificationReplaceHash;
+    } else if (strncmp(key_str, "hexpired_flush_", 15) == 0) {
+        job = KeySpace_PostNotificationFlushAll;
+    } else if (strncmp(key_str, "hexpired_flusha_", 16) == 0) {
+        job = KeySpace_PostNotificationFlushAllAsync;
     } else {
         return VALKEYMODULE_OK;
     }

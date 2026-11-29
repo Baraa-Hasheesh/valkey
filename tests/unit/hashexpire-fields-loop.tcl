@@ -92,7 +92,7 @@ start_server {tags {"hashexpire external:skip"}} {
     }
 
     test {FIELDS loop: INFO keeps expired_keys_with_volatile_items_stale_perc in range} {
-        # D5 a keeps the field name. Only the range is stable, not the value.
+        # The field name is kept. Only the range is stable, not the value.
         r flushall
         r debug set-active-expire 1
         r hsetex h PX 100 FIELDS 1 f v
@@ -205,7 +205,7 @@ proc count_existing {prefix n} {
 
 start_server {tags {"hashexpire external:skip"}} {
     test {FIELDS loop: far-future hashes are not visited} {
-        # Scenario 2 (R17, R18): with only far-future fields, a DB costs one front
+        # With only far-future fields, a DB costs one front
         # estimate, so the visited counter does not move over one second.
         r flushall
         r config set hash-max-listpack-entries 128
@@ -225,7 +225,7 @@ start_server {tags {"hashexpire external:skip"}} {
     }
 
     test {FIELDS loop: a due front starts a fast cycle with a zero stale percentage} {
-        # Scenario 6 (gate, R15). Run hz 1 so the fast cycle is the one that reclaims.
+        # Run hz 1 so the fast cycle is the one that reclaims.
         r flushall
         r config set hash-max-listpack-entries 128
         r debug set-active-expire 1
@@ -281,7 +281,7 @@ start_server {tags {"hashexpire external:skip"}} {
     }
 
     test {FIELDS loop: CONFIG RESETSTAT clears the loop counters} {
-        # P25. RESETSTAT must clear visited, requeued and fast_cycles, and the
+        # RESETSTAT must clear visited, requeued and fast_cycles, and the
         # expired_fields counter. Wait until every due field is gone first, so no
         # cycle can bump the counters between RESETSTAT and the reads.
         r flushall

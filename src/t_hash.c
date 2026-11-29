@@ -66,8 +66,7 @@ static mstime_t entryGetExpiryVsetFunc(const void *e) {
 
 /* Heap block pointed to by the hashtable metadata of a hash with volatile
  * fields. It holds the tracked-expiry cache next to the vset. A hashtable hash with field TTLs pays a 24 B block
- * (32 B bin, +32 B nominal, +40 B measured, design-discussion/05), and one without pays nothing. That cost is
- * accepted (ledger hfe-expiry-pp3:D2=c).
+ * (32 B bin, +32 B nominal, +40 B measured), and one without pays nothing. That cost is accepted.
  *
  * It exists if and only if the hash has a vset. The metadata itself is
  * one pointer, NULL while the hash has no volatile fields. */
@@ -95,7 +94,7 @@ static vset *hashTypeGetVolatileSet(robj *o) {
  * VOLATILE_TRACKED_NOT_INDEXED means "not in the index".
  *
  * Measured problem: removing an entry from the index needs its filed position, and without the cache that is a scan
- * of the hash (design-discussion/03).
+ * of the hash.
  *
  * Hashtable encoding: a long long next to the field vset in the heap block
  * the hashtable metadata points to. Listpack encoding: the second leading tagged entry, written with the
