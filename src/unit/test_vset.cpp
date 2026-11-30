@@ -1500,10 +1500,10 @@ TEST_F(VsetTest, TestVsetRaxStraddlingHashtableFrontRemoveMinimumEntry) {
     for (int i = n1; i < n1 + n3; i++) mockFreeEntry(entries[i]);
 }
 
-/* Straddling RAX child VECTOR bucket. The bucket is not sorted, so a due entry
- * pushed after two future entries must still be removed at its expiry, and not
- * wait behind the future entries until the window end. */
-TEST_F(VsetTest, TestVsetRaxStraddlingUnsortedVectorDueAfterFuture) {
+/* Straddling RAX child VECTOR bucket. The child is kept sorted by expire time, so
+ * a due entry inserted after two future entries must still be removed at its
+ * expiry, and not wait behind the future entries until the window end. */
+TEST_F(VsetTest, TestVsetRaxStraddlingSortedVectorDueAfterFuture) {
     vset set;
     vsetInit(&set);
     mock_entry *entries[130];
@@ -1516,6 +1516,54 @@ TEST_F(VsetTest, TestVsetRaxStraddlingUnsortedVectorDueAfterFuture) {
     size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
     EXPECT_EQ(removed, (size_t)1);
     EXPECT_TRUE(straddle_was_removed(entries[129]));
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}
+
+/* Straddling RAX child VECTOR bucket. An update that moves an entry earlier inside
+ * its 16 ms bin must keep the child sorted, or the VECTOR scan, which stops at the
+ * first future entry, leaves the moved due entry behind until the window end. */
+TEST_F(VsetTest, TestVsetRaxStraddlingVectorInBinUpdateKeepsOrder) {
+    vset set;
+    vsetInit(&set);
+    mock_entry *entries[130];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "far", 127, STRADDLE_FAR);
+    straddle_add(&set, entries, &idx, "a", 1, 17390LL);
+    straddle_add(&set, entries, &idx, "b", 1, 17391LL);
+    /* 17391 -> 17384: same 16 ms bin, so the child is updated in place. */
+    mock_entry *old = entries[128];
+    entries[128] = mockEntryUpdate(old, STRADDLE_DUE);
+    ASSERT_TRUE(vsetUpdateEntry(&set, mockGetExpiry, old, entries[128], 17391LL, STRADDLE_DUE));
+    long long now = STRADDLE_NOW;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    EXPECT_EQ(removed, (size_t)1);
+    EXPECT_EQ(straddle_removed_bad, 0);
+    EXPECT_TRUE(straddle_was_removed(entries[128]));
+    vsetRelease(&set);
+    straddle_free(entries, idx);
+}
+
+/* Straddling RAX child VECTOR bucket. Removing an entry from a child of three or
+ * more must keep the order (no swap with the last entry), or a later future entry
+ * lands before a due one and the scan stops early. */
+TEST_F(VsetTest, TestVsetRaxStraddlingVectorRemoveKeepsOrder) {
+    vset set;
+    vsetInit(&set);
+    mock_entry *entries[131];
+    int idx = 0;
+    straddle_add(&set, entries, &idx, "far", 127, STRADDLE_FAR);
+    straddle_add(&set, entries, &idx, "e1", 1, 17377LL);
+    straddle_add(&set, entries, &idx, "e2", 1, 17380LL);
+    straddle_add(&set, entries, &idx, "e3", 1, 17390LL);
+    ASSERT_TRUE(vsetRemoveEntry(&set, mockGetExpiry, entries[127]));
+    long long now = STRADDLE_NOW;
+    straddle_reset();
+    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
+    EXPECT_EQ(removed, (size_t)1);
+    EXPECT_EQ(straddle_removed_bad, 0);
+    EXPECT_TRUE(straddle_was_removed(entries[128]));
     vsetRelease(&set);
     straddle_free(entries, idx);
 }
