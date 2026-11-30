@@ -1322,7 +1322,7 @@ static inline vsetBucket *removeFromBucket_SINGLE(vsetGetExpiryFunc getExpiry, v
     }
 }
 
-static inline vsetBucket *removeFromBucket_VECTOR(vsetGetExpiryFunc getExpiry, vsetBucket *bucket, void *entry, long long expiry, bool *removed, bool pop) {
+static inline vsetBucket *removeFromBucket_VECTOR(vsetGetExpiryFunc getExpiry, vsetBucket *bucket, void *entry, long long expiry, bool *removed) {
     UNUSED(getExpiry);
     UNUSED(expiry);
 
@@ -1345,22 +1345,9 @@ static inline vsetBucket *removeFromBucket_VECTOR(vsetGetExpiryFunc getExpiry, v
             pvFree(pv);
         }
     } else {
-        /* pop is a more efficient way to remove an element from the vector. However it may
-         * change the order of the elements in the vector, so we should ask the user to indicate if to use pop or not. */
-        if (pop) {
-            uint32_t idx = pvFind(pv, entry);
-            if (idx < vlen) {
-                void *popped_entry = NULL;
-                pvSwap(pv, idx, pvLen(pv) - 1);
-                success = true;
-                new_bucket = vsetBucketFromVector(pvPop(pv, &popped_entry));
-                assert(popped_entry == entry);
-            }
-        } else {
-            pv = pvRemove(pv, entry, &success);
-            if (success)
-                new_bucket = vsetBucketFromVector(pv);
-        }
+        pv = pvRemove(pv, entry, &success);
+        if (success)
+            new_bucket = vsetBucketFromVector(pv);
     }
     if (removed) *removed = success;
     return new_bucket;
@@ -1401,7 +1388,7 @@ static bool removeEntryFromRaxBucket(vsetBucket *rax_bucket, vsetGetExpiryFunc g
         }
         break;
     case VSET_BUCKET_VECTOR: {
-        vsetBucket *new_bucket = removeFromBucket_VECTOR(getExpiry, bucket, entry, 0, &removed, false);
+        vsetBucket *new_bucket = removeFromBucket_VECTOR(getExpiry, bucket, entry, 0, &removed);
         if (new_bucket != bucket) {
             if (vsetBucketType(new_bucket) == VSET_BUCKET_NONE) {
                 raxRemove(vsetBucketRax(rax_bucket), key, key_len, NULL);
@@ -1924,7 +1911,7 @@ bool vsetRemoveEntryWithExpiry(vset *set, vsetGetExpiryFunc getExpiry, void *ent
         bucket = removeFromBucket_SINGLE(getExpiry, bucket, entry, expiry, &removed);
         break;
     case VSET_BUCKET_VECTOR:
-        bucket = removeFromBucket_VECTOR(getExpiry, bucket, entry, expiry, &removed, false);
+        bucket = removeFromBucket_VECTOR(getExpiry, bucket, entry, expiry, &removed);
         break;
     case VSET_BUCKET_HT:
         bucket = removeFromBucket_HASHTABLE(getExpiry, bucket, entry, expiry, &removed);
