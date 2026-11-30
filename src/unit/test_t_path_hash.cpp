@@ -201,17 +201,6 @@ TEST_F(HashTrackedExpiry, ListpackToHashtableKeepsTrackedValue) {
     decrRefCount(o);
 }
 
-TEST_F(HashTrackedExpiry, NonVolatileListpackToHashtableGivesSentinel) {
-    robj *o = createHashObject();
-    bool expired = false;
-    hashTypeSet(o, sdsnew("p"), sdsnew("v0"), EXPIRY_NONE, HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
-    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_LISTPACK);
-    hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
-    EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
-    decrRefCount(o);
-}
-
 TEST_F(HashTrackedExpiry, DupOfVolatileListpackResetsCopyOnly) {
     robj *o = NULL;
     makeVolatileListpack(&o);

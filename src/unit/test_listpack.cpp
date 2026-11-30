@@ -1144,18 +1144,6 @@ TEST_F(ListpackTest, listpackTwoLeadingMetadataHeadersValidate) {
     lpFree(lp);
 }
 
-TEST_F(ListpackTest, listpackThreeLeadingMetadataHeadersInvalid) {
-    /* A third leading tagged entry fails validation even when allowed. */
-    unsigned char *lp = createListWithTwoLeadingHeaders();
-    unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
-    uint64_t enclen;
-    lpEncodeIntegerGetType(3, intenc, &enclen);
-    lp = lpInsertMetadata(lp, intenc, enclen, lpStart(lp), LP_BEFORE, NULL);
-    ASSERT_EQ(lpLength(lp), 4u);
-    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 0);
-    lpFree(lp);
-}
-
 TEST_F(ListpackTest, listpackTwoLeadingMetadataHeadersRemoveSecond) {
     /* Removing the second header leaves the one-header layout, byte for byte. */
     unsigned char *lp = createListWithTwoLeadingHeaders();

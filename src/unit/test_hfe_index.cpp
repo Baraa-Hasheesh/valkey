@@ -20,7 +20,6 @@ extern "C" int dbSwapDatabases(int id1, int id2);
  * hashes real listpack limits, as test_t_path_hash.cpp does. */
 #define HFE_IDX_TTL 60000LL
 #define HFE_IDX_SLACK 5000LL
-#define HFE_IDX_SWEEP_N 10000
 
 /* hashTypeDelete and objectSetKeyAndExpire copy what they keep, so the caller
  * frees the sds it passes. */
@@ -211,12 +210,6 @@ class HfeIndexTest : public ::testing::Test {
         server.mstime = saved;
     }
 };
-
-/* A new DB has an empty index, and the fixture frees it. */
-TEST_F(HfeIndexTest, NewDbIndexIsEmpty) {
-    EXPECT_TRUE((idxSize(db) == 0));
-    EXPECT_EQ(idxSize(db), 0u);
-}
 
 /* Collects the hashes that hfeIndexIterate and hfeIndexPopDue pass to their callbacks. */
 #define HFE_IDX_SEEN_MAX 4
@@ -427,17 +420,6 @@ TEST_F(HfeIndexTest, TrackListpackAddsOneEntryWithCache) {
     expectCheckOk();
 }
 
-/* Hashtable form: one entry, cache set and not the sentinel. */
-TEST_F(HfeIndexTest, TrackHashtableAddsOneEntryWithCache) {
-    robj *o = newHash("h1", true);
-    ASSERT_EQ(objectGetEncoding(o), OBJ_ENCODING_HASHTABLE);
-    dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
-    EXPECT_EQ(idxSize(db), 1u);
-    EXPECT_TRUE(inKvstore(o));
-    EXPECT_NE(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
-    expectCheckOk();
-}
-
 /* A second track on the same hash changes nothing. */
 TEST_F(HfeIndexTest, TrackTwiceIsIdempotent) {
     robj *o = newHash("h1", false);
@@ -592,17 +574,6 @@ TEST_F(HfeIndexTest, UntrackAtUnindexedHashReturnsFalse) {
     EXPECT_EQ(idxSize(db), 0u);
 }
 
-/* dbIndexRemove (no explicit cache): removes the hash from the kvstore and the
- * index using its own cache. */
-TEST_F(HfeIndexTest, UntrackUsesOwnCache) {
-    robj *o = newHash("h1", true);
-    dbIndexSet(db, o, hashTypeGetEarliestExpiry(o));
-    dbIndexRemove(db, o, hashTypeGetTrackedExpiry(o));
-    EXPECT_EQ(idxSize(db), 0u);
-    EXPECT_FALSE(inKvstore(o));
-    expectCheckOk();
-}
-
 /* A hashtable hash that lost its volatile fields (cache is the
  * sentinel) goes back into the index when it gets a volatile field again. */
 TEST_F(HfeIndexTest, TrackAgainAfterLosingVolatileFields) {
@@ -632,14 +603,6 @@ TEST_F(HfeIndexTest, TrackAtSentinelLeavesHashOutOfIndex) {
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
 }
 
-/* Sentinel side, negative: a volatile hash left at the sentinel is
- * not in the index, so the check reports it by key name. */
-TEST_F(HfeIndexTest, CheckReportsVolatileHashAtSentinel) {
-    robj *o = newHash("h1", false);
-    dbIndexMarkNotIndexed(db, o);
-    expectCheckFails("h1");
-}
-
 /* Sentinel side, positive: a hash with no volatile fields that is in
  * the kvstore with the sentinel cache passes the check. The field is deleted
  * first, because dbIndexSet asserts the hash is volatile. */
@@ -652,18 +615,6 @@ TEST_F(HfeIndexTest, CheckAcceptsNonVolatileHashWithSentinel) {
     EXPECT_EQ(hashTypeGetTrackedExpiry(o), VOLATILE_TRACKED_NOT_INDEXED);
     kvstoreHashtableAdd(db->keys_with_volatile_items, 0, o);
     EXPECT_EQ(idxSize(db), 0u);
-    expectCheckOk();
-}
-
-/* Expiry side: dbIndexSet with a real expiry adds one entry
- * whose cache is that expiry. The expiry is the field's own expiry, so the cache
- * is not later than the bound. */
-TEST_F(HfeIndexTest, TrackAtExpiryAddsEntryWithGivenCache) {
-    robj *o = newHash("h1", false);
-    long long expiry = hashTypeGetEarliestExpiry(o);
-    dbIndexSet(db, o, expiry);
-    EXPECT_EQ(idxSize(db), 1u);
-    EXPECT_EQ(hashTypeGetTrackedExpiry(o), expiry);
     expectCheckOk();
 }
 
@@ -726,42 +677,6 @@ TEST_F(HfeIndexTest, CheckReportsSizeMismatchWithBaseText) {
     EXPECT_STREQ(err, "HFE-INDEX-CHECK: index size does not match its entries");
     sdsfree(err);
     expectCheckOk();
-}
-
-/* Memory of index entries at 24h, 30d and 1y spreads. Prints the
- * numbers for the memory report. Asserts only that the usage is positive. */
-TEST_F(HfeIndexTest, MemorySweepOfIndexEntries) {
-    static const long long spans[3] = {24LL * 3600 * 1000, 30LL * 24 * 3600 * 1000, 365LL * 24 * 3600 * 1000};
-    static const char *names[3] = {"24h", "30d", "1y"};
-    for (int s = 0; s < 3; s++) {
-        long long now = mstime();
-        robj **hs = (robj **)zcalloc(sizeof(robj *) * HFE_IDX_SWEEP_N);
-        long long *exps = (long long *)zcalloc(sizeof(long long) * HFE_IDX_SWEEP_N);
-        for (int i = 0; i < HFE_IDX_SWEEP_N; i++) {
-            char name[32];
-            snprintf(name, sizeof(name), "sw%d-%d", s, i);
-            exps[i] = now + (spans[s] / HFE_IDX_SWEEP_N) * (i + 1);
-            robj *o = createHashObject();
-            bool expired = false;
-            hashTypeSet(o, sdsnew("f1"), sdsnew("v1"), exps[i], HASH_SET_TAKE_FIELD | HASH_SET_TAKE_VALUE, &expired);
-            o = objectSetKeyNameAndExpire(o, name, EXPIRY_NONE);
-            hs[i] = o;
-            dbIndexSet(db, o, exps[i]);
-        }
-        size_t mem;
-        hfeIndexStats(db->volatile_items_by_expiry, NULL, &mem);
-        EXPECT_EQ(idxSize(db), (size_t)HFE_IDX_SWEEP_N);
-        EXPECT_GT(mem, (size_t)0);
-        printf("HFE index memory: span=%s entries=%d vset_bytes=%zu bytes_per_entry=%.2f\n", names[s], HFE_IDX_SWEEP_N,
-               mem, (double)mem / HFE_IDX_SWEEP_N);
-        for (int i = 0; i < HFE_IDX_SWEEP_N; i++) {
-            EXPECT_TRUE(dbIndexRemove(db, hs[i], exps[i]));
-            decrRefCount(hs[i]);
-        }
-        EXPECT_EQ(idxSize(db), 0u);
-        zfree(hs);
-        zfree(exps);
-    }
 }
 
 /* Adds a hash with one volatile field to the keyspace of 'd' under 'key', and

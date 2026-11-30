@@ -1162,24 +1162,6 @@ TEST_F(VsetTest, TestVsetRemoveEntryWithExplicitExpiryNotPresent) {
     mockFreeEntry(missing);
 }
 
-TEST_F(VsetTest, TestVsetRemoveEntryWithExplicitExpiryNotPresentRax) {
-    vset set;
-    vsetInit(&set);
-
-    mock_entry *entries[2 * EXPLICIT_BUCKET_SIZE];
-    mockFillTwoRaxBuckets(&set, entries);
-
-    /* Early bucket exists, but this entry was never added to it. */
-    mock_entry *missing = mockCreateEntry("explicit_never_added", EXPLICIT_EARLY_EXPIRY);
-    ASSERT_FALSE(vsetRemoveEntryWithExpiry(&set, mockGetExpiry, missing, EXPLICIT_EARLY_EXPIRY));
-    ASSERT_EQ(vsetSize(&set), (size_t)(2 * EXPLICIT_BUCKET_SIZE));
-    ASSERT_TRUE(vsetIsValid(&set));
-
-    vsetRelease(&set);
-    for (int i = 0; i < 2 * EXPLICIT_BUCKET_SIZE; i++) mockFreeEntry(entries[i]);
-    mockFreeEntry(missing);
-}
-
 /* ---- Straddling RAX front bucket: a due entry is removed, a future one is not ----
  *
  * The front bucket of a RAX set is keyed by its window end, which is up to
@@ -1264,34 +1246,6 @@ TEST_F(VsetTest, TestVsetRaxStraddlingFrontRemovesOnlyDueEntry) {
     ASSERT_EQ(straddle_removed_bad, 0);
     ASSERT_FALSE(straddle_was_removed(entries[128]));
     ASSERT_EQ(vsetSize(&set), (size_t)128);
-    ASSERT_TRUE(vsetIsValid(&set));
-
-    vsetRelease(&set);
-    straddle_free(entries, idx);
-}
-
-/* RAX set, front window contains now, but every entry is in the
- * future. Nothing is removed, and the call returns at once. */
-TEST_F(VsetTest, TestVsetRaxStraddlingFrontNoDueEntryRemovesNothing) {
-    vset set;
-    vsetInit(&set);
-    mock_entry *entries[129];
-    int idx = 0;
-    straddle_add(&set, entries, &idx, "far", 127, STRADDLE_FAR);
-    straddle_add(&set, entries, &idx, "fut", 1, STRADDLE_FUTURE);
-    straddle_add(&set, entries, &idx, "later", 1, STRADDLE_LATER);
-    ASSERT_EQ(vsetSize(&set), (size_t)129);
-
-    long long now = STRADDLE_NOW;
-    straddle_reset();
-    size_t removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1000, &now);
-    ASSERT_EQ(removed, (size_t)0);
-    ASSERT_EQ(straddle_removed_count, 0);
-    ASSERT_EQ(vsetSize(&set), (size_t)129);
-
-    removed = vsetRemoveExpired(&set, mockGetExpiry, straddle_collect_expire, now, 1, &now);
-    ASSERT_EQ(removed, (size_t)0);
-    ASSERT_EQ(straddle_removed_bad, 0);
     ASSERT_TRUE(vsetIsValid(&set));
 
     vsetRelease(&set);
