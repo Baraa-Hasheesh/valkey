@@ -1,0 +1,116 @@
+name: Test Loop
+
+# Stress one tcl test file: each job duplicates the file N times and runs all
+# copies in parallel, and the job itself is repeated across a matrix.
+# Total runs = copies * rounds * repeats.
+# Build config is copied from daily.yml's test-ubuntu-jemalloc job.
+
+on:
+  push:
+    branches:
+      - 'test-loop/**'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "test file to loop (runtest --single path, no .tcl)"
+        default: "unit/cluster/slot-migration"
+      copies:
+        description: "duplicates of the file run in parallel inside one job"
+        default: "10"
+      repeats:
+        description: "how many times the job is repeated (matrix size)"
+        default: "30"
+      rounds:
+        description: "sequential rounds of all copies within one job (runtest --loops)"
+        default: "1"
+
+concurrency:
+  group: test-loop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  TEST_FILE: ${{ github.event.inputs.test || 'unit/cluster/slot-migration' }}
+  COPIES: ${{ github.event.inputs.copies || '10' }}
+  REPEATS: ${{ github.event.inputs.repeats || '30' }}
+  ROUNDS: ${{ github.event.inputs.rounds || '1' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: build matrix
+        id: plan
+        run: |
+          python3 - >> $GITHUB_OUTPUT <<'EOF'
+          import json, os
+          repeats = max(1, min(int(os.environ["REPEATS"]), 256))
+          include = [{"run": i + 1} for i in range(repeats)]
+          print("matrix=" + json.dumps({"include": include}))
+          EOF
+      - name: summary
+        run: |
+          echo "\`$TEST_FILE\`: $COPIES parallel copies x $ROUNDS round(s) x $REPEATS job(s) = $((COPIES * ROUNDS * REPEATS)) runs." >> $GITHUB_STEP_SUMMARY
+
+  loop:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout Valkey
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install libbacktrace
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ianlancetaylor/libbacktrace
+          ref: b9e40069c0b47a722286b94eb5231f7f05c08713
+          path: libbacktrace
+      - run: cd libbacktrace && ./configure && make && sudo make install
+      - name: make
+        run: make -j4 SERVER_CFLAGS='-Werror' USE_LIBBACKTRACE=yes
+      - name: testprep
+        run: sudo apt-get install tcl8.6 tclx
+      - name: duplicate test file
+        run: |
+          set -eu
+          src="tests/$TEST_FILE.tcl"
+          test -f "$src"
+          : > /tmp/single-args
+          for i in $(seq 1 "$COPIES"); do
+            n=$(printf '%02d' "$i")
+            cp "$src" "tests/$TEST_FILE-dup$n.tcl"
+            printf -- '--single %s-dup%s ' "$TEST_FILE" "$n" >> /tmp/single-args
+          done
+          echo "copies: $(cat /tmp/single-args)"
+      - name: run copies in parallel
+        run: |
+          mkdir -p test-failures
+          # One tcl client per copy, so all copies run concurrently.
+          ./runtest $(cat /tmp/single-args) \
+            --clients "$COPIES" --loops "$ROUNDS" \
+            --verbose --dump-logs \
+            --failures-output test-failures/run-${{ matrix.run }}.json
+      - name: job result
+        if: always()
+        run: |
+          f=test-failures/run-${{ matrix.run }}.json
+          echo "### run ${{ matrix.run }}: $COPIES parallel copies x $ROUNDS round(s) of \`$TEST_FILE\`" >> $GITHUB_STEP_SUMMARY
+          if [ -s "$f" ]; then
+            echo '```json' >> $GITHUB_STEP_SUMMARY
+            cat "$f" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          else
+            echo "no reported failures" >> $GITHUB_STEP_SUMMARY
+          fi
+      - name: Upload test failures
+        if: always()
+        uses: ./.github/actions/upload-test-failures
+        with:
+          job-name: loop-run-${{ matrix.run }}
