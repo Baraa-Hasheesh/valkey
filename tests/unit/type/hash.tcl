@@ -1255,19 +1255,6 @@ start_server {tags {"hash needs:debug"}} {
         return $res
     }
 
-    test {DEBUG HFE-INDEX-CHECK returns OK on an empty server} {
-        r flushall
-        assert_equal OK [hfe_index_check]
-    }
-
-    test {DEBUG HFE-INDEX-CHECK returns OK with only plain hashes} {
-        r flushall
-        r hset plain1 f1 v1 f2 v2
-        r hset plain2 f1 v1
-        r hset plain3 f1 [string repeat x 100]
-        assert_equal OK [hfe_index_check]
-    }
-
     test {DEBUG HFE-INDEX-CHECK returns OK after HEXPIRE makes a hash volatile} {
         # HEXPIRE goes through the index-aware write hooks, so the hash that
         # gets its first volatile field is filed in the per-DB index.

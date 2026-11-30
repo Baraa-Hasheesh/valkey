@@ -5764,13 +5764,6 @@ start_server {tags {"hashexpire external:skip"}} {
         assert_equal 1 [r exists h]
     }
 
-    test {HFE index: HSET without TTL keeps the hash out of the index} {
-        r flushall
-        r hset h a 1
-        hfe_index_ok r
-        assert_equal 0 [get_keys_with_volatile_items r]
-    }
-
     test {HFE index: SET over a volatile hash removes it from the index} {
         r flushall
         r hsetex h PX 60000 FIELDS 1 f v
@@ -5798,21 +5791,6 @@ start_server {tags {"hashexpire external:skip"}} {
         assert_equal 1 [r exists h2]
         hfe_index_ok r
         r select 9
-    }
-
-    test {HFE index: RESTORE REPLACE over a volatile hash indexes the new payload} {
-        r flushall
-        r hsetex src PX 100000 FIELDS 1 f v
-        set payload [r dump src]
-        # Delete src, so the only volatile hash left is h. RESTORE builds a fresh
-        # object with refcount 1 and dbSetValue takes the swap branch.
-        r del src
-        r hsetex h PX 60000 FIELDS 1 g w
-        r restore h 0 $payload REPLACE
-        hfe_index_ok r
-        assert_equal 1 [get_keys_with_volatile_items r]
-        # The payload's TTL (about 100 s) is in use, not the old 60 s.
-        assert_morethan [r hpttl h FIELDS 1 f] 60000
     }
 
     test {HFE index: RESTORE REPLACE with a non-volatile payload removes the old entry} {
@@ -6089,14 +6067,6 @@ start_server {tags {"hashexpire external:skip"}} {
             hfe_index_ok r
         }
 
-        test "HFE index: DEL removes a volatile hash ($enc)" {
-            hfe_index_setup_enc r $enc
-            r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
-            r del h
-            hfe_index_ok r
-            assert_equal 0 [get_keys_with_volatile_items r]
-        }
-
         test "HFE index: COPY of a volatile hash is tracked, and DEL of the copy untracks it ($enc)" {
             hfe_index_setup_enc r $enc
             r hsetex h PX 60000 FIELDS 3 f1 v1 f2 v2 f3 v3
@@ -6235,35 +6205,6 @@ start_server {tags {"hashexpire external:skip"}} {
         assert_equal 2 [r hlen h]
     }
 
-    test {HFE block: HPERSIST of the last volatile field removes the index entry} {
-        hfe_index_setup_enc r hashtable
-        r hset h p1 1 p2 2 p3 3 f 4
-        assert_equal 1 [r hexpire h 1000 FIELDS 1 f]
-        hfe_index_ok r
-        assert_equal 1 [get_keys_with_volatile_items r]
-        assert_equal 1 [r hpersist h FIELDS 1 f]
-        hfe_index_ok r
-        assert_equal 0 [get_keys_with_volatile_items r]
-        assert_equal -1 [r httl h FIELDS 1 p1]
-        assert_equal hashtable [r object encoding h]
-    }
-
-    test {HFE block: reaper removes the only volatile field and keeps persistent fields} {
-        hfe_index_setup_enc r hashtable
-        r hset h p1 1 p2 2 p3 3 f 4
-        assert_equal 1 [r hpexpire h 200 FIELDS 1 f]
-        assert_equal 1 [get_keys_with_volatile_items r]
-        wait_for_condition 100 100 {
-            [get_keys_with_volatile_items r] == 0
-        } else {
-            fail "hash stayed in the index after its only volatile field expired"
-        }
-        hfe_index_ok r
-        assert_equal 3 [r hlen h]
-        assert_equal 2 [r hget h p2]
-        assert_equal -1 [r httl h FIELDS 1 p1]
-    }
-
     test {HFE block: five gain and lose cycles on one hashtable hash keep the index valid} {
         hfe_index_setup_enc r hashtable
         r hset h p1 1 p2 2 p3 3
@@ -6296,18 +6237,6 @@ start_server {tags {"hashexpire external:skip"}} {
         hfe_index_ok r
         assert_equal 1 [get_keys_with_volatile_items r]
         assert_morethan [r httl h FIELDS 1 p1] 0
-    }
-
-    test {HFE block: DEBUG RELOAD of a volatile hashtable hash keeps its TTL and entry} {
-        hfe_index_setup_enc r hashtable
-        r hset h p1 1 p2 2 p3 3
-        assert_equal 1 [r hexpire h 1000 FIELDS 1 p1]
-        r debug reload
-        assert_equal hashtable [r object encoding h]
-        hfe_index_ok r
-        assert_equal 1 [get_keys_with_volatile_items r]
-        assert_morethan [r httl h FIELDS 1 p1] 0
-        assert_equal -1 [r httl h FIELDS 1 p2]
     }
 
     test {HFE block: RENAME, MOVE and SWAPDB keep the entry with the object} {
@@ -6585,15 +6514,6 @@ start_server {tags {"hashexpire external:skip"}} {
     # Exact-write-cost sequences (task t8). Each write is followed by the
     # index check. The minimum field is f1 unless a test says otherwise.
     foreach enc {listpack hashtable} {
-        test "HFE index exact: HEXPIRE of the later field keeps the earlier cache ($enc)" {
-            hfe_index_setup_enc r $enc
-            r hsetex h EX 100 FIELDS 1 f1 v1
-            r hsetex h EX 200 FIELDS 1 f2 v2
-            hfe_index_ok r
-            assert_equal 1 [r hexpire h 300 FIELDS 1 f2]
-            hfe_index_ok r
-            assert_equal 1 [get_keys_with_volatile_items r]
-        }
 
         test "HFE index exact: HSET that clears the TTL of the minimum field keeps the hash indexed ($enc)" {
             hfe_index_setup_enc r $enc

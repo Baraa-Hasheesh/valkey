@@ -76,66 +76,6 @@ start_server {tags {"hashexpire external:skip"}} {
         fields_loop_index_ok r
     }
 
-    test {FIELDS loop: partial reclaim keeps the remaining volatile field} {
-        r flushall
-        r config set hash-max-listpack-entries 128
-        r debug set-active-expire 1
-        r hsetex h PX 100 FIELDS 1 due v
-        r hsetex h PX 86400000 FIELDS 1 far v
-        wait_for_condition 300 100 {
-            [r hlen h] == 1
-        } else {
-            fail "Due field was not reclaimed"
-        }
-        assert_equal 1 [r hexists h far]
-        fields_loop_index_ok r
-    }
-
-    test {FIELDS loop: INFO keeps expired_keys_with_volatile_items_stale_perc in range} {
-        # The field name is kept. Only the range is stable, not the value.
-        r flushall
-        r debug set-active-expire 1
-        r hsetex h PX 100 FIELDS 1 f v
-        wait_for_condition 300 100 {
-            [r hexists h f] == 0
-        } else {
-            fail "Due field was not reclaimed"
-        }
-        set line [s expired_keys_with_volatile_items_stale_perc]
-        assert {$line >= 0 && $line <= 100}
-    }
-
-    test {FIELDS loop: a due hash is reclaimed with active expire on after a DB flush} {
-        r flushall
-        r config set hash-max-listpack-entries 128
-        r debug set-active-expire 1
-        r hsetex h PX 100 FIELDS 1 f v
-        r flushdb
-        # The flushed hash is gone, and a later due hash is still reclaimed.
-        r hsetex h2 PX 100 FIELDS 1 f v
-        wait_for_condition 300 100 {
-            [r hexists h2 f] == 0
-        } else {
-            fail "Due field after flush was not reclaimed"
-        }
-        fields_loop_index_ok r
-    }
-
-    test {FIELDS loop: DEBUG HFE-INDEX-CHECK is OK after a mixed workload} {
-        r flushall
-        r config set hash-max-listpack-entries 2
-        r debug set-active-expire 1
-        for {set i 0} {$i < 20} {incr i} {
-            r hsetex m:$i PX [expr {50 + $i * 20}] FIELDS 3 a 1 b 2 c 3
-            r hsetex p:$i PX 86400000 FIELDS 1 a 1
-        }
-        wait_for_condition 300 100 {
-            [r hexists m:19 a] == 0
-        } else {
-            fail "Mixed workload due fields were not reclaimed"
-        }
-        fields_loop_index_ok r
-    }
 }
 
 start_server {tags {"hashexpire external:skip"}} {

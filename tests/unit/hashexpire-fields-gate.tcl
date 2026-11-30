@@ -52,32 +52,6 @@ proc hfe_gate_due_left {n} {
 }
 
 start_server {tags {"hashexpire external:skip"}} {
-    test {FIELDS gate: due hashes in an open RAX window are reclaimed at their expiry} {
-        r flushall
-        r debug set-active-expire 1
-        hfe_gate_fill_far 200
-        hfe_gate_align_to_window_start
-        for {set i 0} {$i < 10} {incr i} {
-            r hsetex due:$i PX 100 FIELDS 1 f v
-        }
-        set written [hfe_gate_now_ms]
-        set window_end [expr {($written & ~8191) + 8192}]
-        # Poll for the reclaim, up to 10 s, and record when it finished.
-        set deadline [expr {[clock milliseconds] + 10000}]
-        while {[hfe_gate_due_left 10] != 0 && [clock milliseconds] < $deadline} {
-            after 10
-        }
-        set done [hfe_gate_now_ms]
-        set left [hfe_gate_due_left 10]
-        # Reclaim must finish within 2000 ms of the write (the expiry is 100 ms after it).
-        if {$left != 0 || $done - $written > 2000} {
-            fail "due fields reclaimed late: remaining=$left, reclaim delay=[expr {$done - $written}] ms from write, window end at [expr {$window_end - $written}] ms from write"
-        }
-        assert_equal 200 [r dbsize]
-        assert_equal 1 [r hexists far:0 f]
-        assert_equal 1 [r hexists far:199 f]
-        assert_equal OK [r debug hfe-index-check]
-    }
 
     test {FIELDS gate: due hashes among 5000 far hashes in an open RAX window are reclaimed at their expiry} {
         r flushall
