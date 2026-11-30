@@ -290,11 +290,13 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
         }
         /* Take the names and mark the hashes as not indexed before any post job can run and free them. The in-use
          * and importing test runs at the visit, so each popped hash gets one name copy and one cache write here.
-         * The write may hit a hash a background iterator is serializing. That is safe: the cache is a fixed-width
-         * 8-byte in-place replace in the listpack (hashTypeSetTrackedExpiry, no resize or move), and a serializer
-         * that reads it mid-write can only capture a stale or torn value, which loading discards
-         * (dbTrackKeyWithVolatileItems resets the cache of a restored hash). The requeue below has to write the
-         * cache in any order, so testing in-use first would not avoid the write. */
+         * The write may hit a hash a background iterator is serializing. That is safe. For a listpack hash, the cache
+         * is the leading tracked-expiry entry, replaced in place with LP_REPLACE by lpInsertMetadata() (no resize or
+         * move, see hashTypeSetTrackedExpiry()). The RDB saver walks the fields from lpFirst(), which skips tagged
+         * entries, so it never reads that slot. For a hashtable hash, the cache is the tracked field of the volatile
+         * block, which the saver does not read. dbTrackKeyWithVolatileItems() resets the cache of a restored hash,
+         * as a backstop. The requeue below has to write the cache in any order, so testing in-use first would not
+         * avoid the write. */
         for (size_t i = 0; i < pass->batch_count; i++) {
             robj *o = pass->popped[i];
             pass->names[i] = sdsdup(objectGetKey(o));
@@ -315,8 +317,9 @@ bool activeExpireFieldsDb(serverDb *db, monotime start, ustime_t timelimit_us, l
                     (bgIteration_isEntryInuse(o) ||
                      kvstoreIsImporting(db->keys_with_volatile_items, getKVStoreIndexForKey(name)))) {
                     /* The in-use and importing test runs here, once per name, before the reclaim: an in-use hash
-                     * is not reclaimed. The requeue is counted here, at the visit. The cache write by dbIndexSet() is the
-                     * same fixed-width in-place replace described above, so it is safe on an in-use hash. */
+                     * is not reclaimed. The requeue is counted here, at the visit. The cache write by dbIndexSet() is
+                     * the write described above, so it is safe on an in-use hash: the saver skips a listpack's cache
+                     * entry, and it does not read a hashtable hash's tracked field. */
                     server.stat_hfe_fields_requeued++;
                     dbIndexSet(db, o, now + ACTIVE_EXPIRE_REQUEUE_MS);
                 } else if (o && objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields(o) &&
