@@ -49,7 +49,10 @@ bool hfeIndexUpdate(hfeIndex *idx, robj *oldo, robj *newo, long long old_expiry,
 /* The expire pass's front read and removal. When the front of the index, as a bound (hfeIndexEarliestPossible), is
  * later than 'now', or the index is empty, returns 0. Otherwise removes up to 'max_count' hashes that may be due at
  * 'now' and calls 'fn' for each, without touching the index from 'fn'. Returns the number of hashes 'fn' counted.
- * The removed hashes keep their cache, and the caller marks them not indexed. */
+ * The removed hashes keep their cache, and the caller marks them not indexed. The pop goes through the vset
+ * straddle-slack gate: a hash in an open hashtable bucket of more than 2048 hashes is reclaimed up to 4096 ms (half
+ * the 8192 ms bucket window) after it is due. The gate is kept, because zero slack would walk the whole bucket on
+ * every call. */
 size_t hfeIndexPopDue(hfeIndex *idx, hfeIndexPopFunc fn, mstime_t now, size_t max_count, void *ctx);
 
 /* The earliest expiry the index may hold, as a bound and not a cache: it is not later than any cache in the index.
